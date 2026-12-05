@@ -101,7 +101,7 @@ internal object PsbtReader {
                     }
                 }
             }
-            Global(version, tx, xpubs, unknown)
+            Global(version, tx, xpubs, unknown, explicitVersion = known.any { it.key[0] == 0xfb.toByte() })
         }
 
         /********** Inputs **********/
@@ -482,7 +482,8 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
 
         val locktime = computeV2Locktime(parsedInputs, fallbackLocktime).getOrElse { return Either.Left(it) }
         val tx = Transaction(txVersion, txIns, txOuts, locktime)
-        val global = Global(psbtVersion, tx, xpubs, unknownGlobal, fallbackLocktime, txModifiable)
+        val inputsOmittingSequence = txIns.indices.filter { parsedInputs[it].sequence == null }.map { txIns[it].outPoint }.toSet()
+        val global = Global(psbtVersion, tx, xpubs, unknownGlobal, fallbackLocktime, txModifiable, inputsOmittingSequence = inputsOmittingSequence)
 
         val inputs = txIns.indices.map { idx ->
             val f = parsedInputs[idx]

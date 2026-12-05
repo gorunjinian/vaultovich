@@ -80,7 +80,7 @@ internal object PsbtWriter {
         /********** Global types **********/
         writeDataEntry(DataEntry(ByteVector("00"), ByteVector(Transaction.write(psbt.global.tx, Protocol.PROTOCOL_VERSION or Transaction.SERIALIZE_TRANSACTION_NO_WITNESS))), out)
         writeGlobalXpubs(psbt, out)
-        if (psbt.global.version > 0) {
+        if (psbt.global.version > 0 || psbt.global.explicitVersion) {
             writeDataEntry(DataEntry(ByteVector("fb"), ByteVector(Pack.writeInt32LE(psbt.global.version.toInt()))), out)
         }
         psbt.global.unknown.forEach { writeDataEntry(it, out) }
@@ -140,7 +140,10 @@ internal object PsbtWriter {
             // PSBT_IN_PREVIOUS_TXID — the txid in internal (little-endian) byte order, i.e. TxHash bytes.
             writeDataEntry(DataEntry(ByteVector("0e"), txIn.outPoint.hash.value), out)
             writeDataEntry(DataEntry(ByteVector("0f"), ByteVector(Pack.writeInt32LE(txIn.outPoint.index.toInt()))), out)
-            writeDataEntry(DataEntry(ByteVector("10"), ByteVector(Pack.writeInt32LE(txIn.sequence.toInt()))), out)
+            // PSBT_IN_SEQUENCE is optional; leave it out again where the PSBT we read did (Global.inputsOmittingSequence).
+            if (!txIn.isFinal || txIn.outPoint !in psbt.global.inputsOmittingSequence) {
+                writeDataEntry(DataEntry(ByteVector("10"), ByteVector(Pack.writeInt32LE(txIn.sequence.toInt()))), out)
+            }
             input.unknown.forEach { writeDataEntry(it, out) }
             out.write(0x00) // separator
         }

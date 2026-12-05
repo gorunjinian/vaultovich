@@ -464,9 +464,12 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
                 psbts.map { it.inputs.size }.toSet() != setOf(psbts[0].global.tx.txIn.size) -> Either.Left(UpdateFailure.CannotCombine("some psbts have an invalid number of inputs"))
                 psbts.map { it.outputs.size }.toSet() != setOf(psbts[0].global.tx.txOut.size) -> Either.Left(UpdateFailure.CannotCombine("some psbts have an invalid number of outputs"))
                 else -> {
+                    // An optional field any of the PSBTs states is data, and the combiner keeps it.
                     val global = psbts[0].global.copy(
                         unknown = combineUnknown(psbts.map { it.global.unknown }),
-                        extendedPublicKeys = combineExtendedPublicKeys(psbts.map { it.global.extendedPublicKeys })
+                        extendedPublicKeys = combineExtendedPublicKeys(psbts.map { it.global.extendedPublicKeys }),
+                        explicitVersion = psbts.any { it.global.explicitVersion },
+                        inputsOmittingSequence = psbts.map { it.global.inputsOmittingSequence }.reduce { a, b -> a intersect b }
                     )
                     val combined = Psbt(
                         global,
@@ -535,7 +538,10 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
                             txOut = psbts.flatMap { it.global.tx.txOut }
                         ),
                         extendedPublicKeys = psbts.flatMap { it.global.extendedPublicKeys }.distinct(),
-                        unknown = psbts.flatMap { it.global.unknown }.distinct()
+                        unknown = psbts.flatMap { it.global.unknown }.distinct(),
+                        explicitVersion = psbts.any { it.global.explicitVersion },
+                        // The inputs are distinct (checked above), so each keeps whatever its own PSBT said.
+                        inputsOmittingSequence = psbts.flatMap { it.global.inputsOmittingSequence }.toSet()
                     )
                     Either.Right(psbts[0].copy(
                         global = global,

@@ -65,6 +65,11 @@ data class DataEntry(@JvmField val key: ByteVector, @JvmField val value: ByteVec
  * @param tx partially signed transaction. NB: the transaction must be serialized with the "old" format (without witnesses).
  * @param extendedPublicKeys (optional) extended public keys used when signing inputs and producing outputs.
  * @param unknown (optional) unknown global entries.
+ *
+ * [explicitVersion] and [inputsOmittingSequence] record two optional fields whose absence the model can't otherwise
+ * show, because the reader fills in their defaults. BIP-174 says "the Signer must only add data to a PSBT", so a PSBT
+ * read, signed and written again must not gain or lose either field. A PSBT built in code leaves both at their
+ * defaults, which write the fields the way earlier versions always did.
  */
 data class Global(
     @JvmField val version: Long,
@@ -74,7 +79,18 @@ data class Global(
     /** PSBT v2 (BIP-370) fallback locktime (`PSBT_GLOBAL_FALLBACK_LOCKTIME`). Null for v0. */
     @JvmField val fallbackLocktime: Long? = null,
     /** PSBT v2 (BIP-370) tx-modifiable flags (`PSBT_GLOBAL_TX_MODIFIABLE`). Null for v0/absent. */
-    @JvmField val txModifiable: Byte? = null
+    @JvmField val txModifiable: Byte? = null,
+    /**
+     * Whether a v0 PSBT states `PSBT_GLOBAL_VERSION` = 0, which BIP-174 lets it leave out. The writer emits the field
+     * for v0 only when this is set. Ignored for v2, which always carries the field.
+     */
+    @JvmField val explicitVersion: Boolean = false,
+    /**
+     * The v2 inputs, by outpoint, whose map had no `PSBT_IN_SEQUENCE`. BIP-370 reads an absent sequence as
+     * `0xffffffff`, and that is what [tx] holds for them; the writer leaves the field out again for an input listed
+     * here as long as its sequence is still final. Ignored for v0, whose sequences live in the global transaction.
+     */
+    @JvmField val inputsOmittingSequence: Set<OutPoint> = emptySet()
 )
 
 /** A PSBT input. A valid PSBT must contain one such input per input of the [[Global.tx]]. */
