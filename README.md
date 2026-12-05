@@ -27,7 +27,7 @@ Android dependencies. It parses, derives, signs and serialises — nothing else.
 
 ```kotlin
 dependencies {
-    implementation("com.gorunjinian:vaultovich:0.1.0")
+    implementation("com.gorunjinian:vaultovich:0.3.1")
 
     // Required: a secp256k1 JNI binding for your platform.
     implementation("fr.acinq.secp256k1:secp256k1-kmp-jni-android:0.24.0")  // Android
