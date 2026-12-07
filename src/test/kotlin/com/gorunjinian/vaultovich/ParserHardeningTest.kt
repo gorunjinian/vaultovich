@@ -81,6 +81,24 @@ class ParserHardeningTest {
     }
 
     @Test
+    fun keyTypesMustBeMinimallyEncoded() {
+        // BIP-174: the key type "must be minimally encoded". Fields are matched on a key's first byte, so
+        // PSBT_IN_PREVIOUS_TXID (0x0e) written as fd0e00 passed as an unknown entry, which a lenient parser may read as
+        // the field. Bitcoin Core's ReadCompactSize refuses it.
+        assertEquals(ParseFailure.InvalidContent, assertLeft(psbtWithInput(entry(Hex.decode("fd0e00"), Hex.decode("ab".repeat(32))))))
+        // Any type, with key data after it, and in the global map too
+        assertEquals(ParseFailure.InvalidContent, assertLeft(psbtWithInput(entry(Hex.decode("fdf000") + byteArrayOf(1, 2), ByteArray(0)))))
+        assertEquals(ParseFailure.InvalidContent, assertLeft(magic + entry(Hex.decode("fe02000000"), Hex.decode("02000000")) + globalMap + separator + separator))
+        // A type cut short by the end of its key
+        assertEquals(ParseFailure.InvalidContent, assertLeft(psbtWithInput(entry(Hex.decode("fd0e"), ByteArray(0)))))
+
+        // A type that needs the longer form is still an unknown entry, kept as written
+        val result = Psbt.read(psbtWithInput(entry(Hex.decode("fdfd00") + byteArrayOf(1, 2), ByteArray(0))))
+        assertTrue("expected Right, got $result", result is Either.Right)
+        assertEquals(ByteVector("fdfd000102"), (result as Either.Right).value.inputs.single().unknown.single().key)
+    }
+
+    @Test
     fun psbtV2CountsLargerThanTheRemainingBytesAreRejected() {
         // PSBT_GLOBAL_INPUT_COUNT / OUTPUT_COUNT were narrowed to Int unchecked: 0x7fffffff pre-sized a list of 2^31
         // entries, whose OutOfMemoryError escaped Psbt.read, and 2^32 + 1 wrapped to 1.

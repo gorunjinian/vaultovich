@@ -75,6 +75,10 @@ internal object PsbtWriter {
         // BIP-375: every silent-payment field "requires exclusion" in v0. Dropping them silently would
         // discard proofs the signer just produced, so a v0 PSBT carrying any of them is a caller error.
         require(!psbt.hasSilentPaymentFields) { "silent payment fields require PSBT version 2 (BIP-375)" }
+        // The same goes for BIP-370's own fields, which the reader refuses in v0. Psbt.combine doesn't
+        // compare versions, so a v2 PSBT's required-locktime entries can still reach a v0 one.
+        val v2Field = psbt.firstV2OnlyField
+        require(v2Field == null) { "$v2Field requires PSBT version 2 (BIP-370)" }
         writeMagic(out)
 
         /********** Global types **********/

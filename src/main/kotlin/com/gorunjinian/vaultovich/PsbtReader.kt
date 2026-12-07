@@ -46,6 +46,7 @@ internal object PsbtReader {
             val keyTypes = setOf(0x00.toByte(), 0x01.toByte(), 0xfb.toByte())
             val (known, unknown) = globalMap.partition { keyTypes.contains(it.key[0]) }
             if (unknown.any(Bip374Fields::isGlobalSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
+            PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.global)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
             val version = known.find { it.key[0] == 0xfb.toByte() }?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidPsbtVersion("version key must contain exactly 1 byte"))
@@ -70,7 +71,7 @@ internal object PsbtReader {
                         }
                         when {
                             tx.txIn.any { input -> input.hasWitness || !input.signatureScript.isEmpty() } -> return Either.Left(ParseFailure.InvalidGlobalTx("global tx inputs must have empty scriptSigs and witness"))
-                            tx.txOut.any { !it.hasValidAmount() } -> return Either.Left(ParseFailure.InvalidGlobalTx("global tx output amount out of range"))
+                            tx.txOut.any { txOut -> !txOut.hasValidAmount() } -> return Either.Left(ParseFailure.InvalidGlobalTx("global tx output amount out of range"))
                             else -> tx
                         }
                     }
@@ -115,6 +116,7 @@ internal object PsbtReader {
             }
             val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) }
             if (unknown.any(Bip374Fields::isInputSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
+            PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.input)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
             val nonWitnessUtxo = known.find { it.key[0] == 0x00.toByte() }?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo key must contain exactly 1 byte"))
@@ -126,7 +128,7 @@ internal object PsbtReader {
                         }
                         when {
                             inputTx.txid != txIn.outPoint.txid || txIn.outPoint.index >= inputTx.txOut.size -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo does not match psbt outpoint"))
-                            inputTx.txOut.any { !it.hasValidAmount() } -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo amount out of range"))
+                            inputTx.txOut.any { txOut -> !txOut.hasValidAmount() } -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo amount out of range"))
                             else -> inputTx
                         }
                     }
@@ -276,7 +278,7 @@ internal object PsbtReader {
         }
 
         /********** Outputs **********/
-        val outputs = global.tx.txOut.map {
+        val outputs = global.tx.txOut.map { _ ->
             val keyTypes = setOf<Byte>(0x00, 0x01, 0x02, 0x05, 0x07)
             val entries = readDataMap(input).getOrElse {
                 return when (it) {
@@ -286,6 +288,7 @@ internal object PsbtReader {
             }
             val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) }
             if (unknown.any(Bip374Fields::isOutputSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
+            PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.output)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
             val redeemScript = known.find { it.key[0] == 0x00.toByte() }?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("redeem script key must contain exactly 1 byte"))
@@ -424,7 +427,7 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
 
         /********** Inputs (v2) **********/
         val parsedInputs = ArrayList<ParsedV2Input>(inputCount)
-        repeat(inputCount) {
+        repeat(inputCount) { _ ->
             val entries = readDataMap(input).getOrElse {
                 return when (it) {
                     is ReadEntryFailure.DuplicateKeys -> Either.Left(ParseFailure.DuplicateKeys)
@@ -436,7 +439,7 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
 
         /********** Outputs (v2) **********/
         val parsedOutputs = ArrayList<ParsedV2Output>(outputCount)
-        repeat(outputCount) {
+        repeat(outputCount) { _ ->
             val entries = readDataMap(input).getOrElse {
                 return when (it) {
                     is ReadEntryFailure.DuplicateKeys -> Either.Left(ParseFailure.DuplicateKeys)
@@ -824,6 +827,11 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         val keyLength = readLength(input) ?: return Either.Left(ReadEntryFailure.InvalidData)
         if (keyLength == 0) return Either.Left(ReadEntryFailure.EndOfDataMap)
         val key = input.readNBytes(keyLength) ?: return Either.Left(ReadEntryFailure.InvalidData)
+        // BIP-174: the key type is a compact size that "must be minimally encoded". Fields are matched on the key's
+        // first byte, so a type written on more bytes than it needs (0x0e as fd0e00) would pass as an unknown entry
+        // that a lenient parser reads as the field. varint refuses it, as Bitcoin Core's ReadCompactSize does, and a
+        // type cut short by the end of the key.
+        if (runCatching { BtcSerializer.varint(ByteArrayInput(key)) }.isFailure) return Either.Left(ReadEntryFailure.InvalidData)
 
         val valueLength = readLength(input) ?: return Either.Left(ReadEntryFailure.InvalidData)
         val value = input.readNBytes(valueLength) ?: return Either.Left(ReadEntryFailure.InvalidData)

@@ -516,3 +516,41 @@ internal fun createOutput(
     redeemScript != null -> Output.NonWitnessOutput(redeemScript, derivationPaths, unknown)
     else -> Output.UnspecifiedOutput(derivationPaths, taprootInternalKey, taprootDerivationPaths, unknown)
 }
+
+/**
+ * The key types BIP-370 defines for PSBT v2 only, with their names. BIP-174's field tables list
+ * each one as requiring exclusion from version 0, and BIP-370's test vectors count a v0 PSBT that
+ * carries one as invalid. A v2-aware tool may read the transaction from these fields instead of
+ * the unsigned transaction, and so see a different one. The key type alone decides, whatever key
+ * data follows it.
+ */
+internal object PsbtV2OnlyFields {
+    val global: Map<Byte, String> = mapOf(
+        0x02.toByte() to "PSBT_GLOBAL_TX_VERSION",
+        0x03.toByte() to "PSBT_GLOBAL_FALLBACK_LOCKTIME",
+        0x04.toByte() to "PSBT_GLOBAL_INPUT_COUNT",
+        0x05.toByte() to "PSBT_GLOBAL_OUTPUT_COUNT",
+        0x06.toByte() to "PSBT_GLOBAL_TX_MODIFIABLE",
+    )
+    val input: Map<Byte, String> = mapOf(
+        0x0e.toByte() to "PSBT_IN_PREVIOUS_TXID",
+        0x0f.toByte() to "PSBT_IN_OUTPUT_INDEX",
+        0x10.toByte() to "PSBT_IN_SEQUENCE",
+        0x11.toByte() to "PSBT_IN_REQUIRED_TIME_LOCKTIME",
+        0x12.toByte() to "PSBT_IN_REQUIRED_HEIGHT_LOCKTIME",
+    )
+    val output: Map<Byte, String> = mapOf(
+        0x03.toByte() to "PSBT_OUT_AMOUNT",
+        0x04.toByte() to "PSBT_OUT_SCRIPT",
+    )
+
+    /** The name of the first entry in [entries] whose key type is one of [types], or null. */
+    fun firstIn(entries: List<DataEntry>, types: Map<Byte, String>): String? =
+        entries.firstNotNullOfOrNull { entry -> if (entry.key.size() == 0) null else types[entry.key[0]] }
+}
+
+/** The name of the first v2-only field ([PsbtV2OnlyFields]) among this PSBT's unknown entries, or null. */
+internal val Psbt.firstV2OnlyField: String?
+    get() = PsbtV2OnlyFields.firstIn(global.unknown, PsbtV2OnlyFields.global)
+        ?: inputs.firstNotNullOfOrNull { PsbtV2OnlyFields.firstIn(it.unknown, PsbtV2OnlyFields.input) }
+        ?: outputs.firstNotNullOfOrNull { PsbtV2OnlyFields.firstIn(it.unknown, PsbtV2OnlyFields.output) }
