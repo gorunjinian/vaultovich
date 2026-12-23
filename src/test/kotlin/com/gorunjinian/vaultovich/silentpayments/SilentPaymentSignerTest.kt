@@ -341,13 +341,24 @@ class SilentPaymentSignerTest {
         val spendKey = key(14)
         val p2wpkh = prevTx(Script.pay2wpkh(spendKey.publicKey()), 5)
         assertCannotSign(spendPsbt(p2wpkh, witnessInput(p2wpkh, null, listOf(tweakEntry()))).signSilentPaymentInput(spendKey, 0), "not P2TR")
-        val prev = receivedOutput(spendKey)
-        val noWitnessUtxo = Input.NonWitnessInput.PartiallySignedNonWitnessInput(
-            prev, 0, null, emptyMap(), emptyMap(), null, emptySet(), emptySet(), emptySet(), emptySet(), listOf(tweakEntry()),
-        )
-        assertCannotSign(spendPsbt(prev, noWitnessUtxo).signSilentPaymentInput(spendKey, 0), "PSBT_IN_WITNESS_UTXO")
-        assertTrue(spendPsbt(prev, noWitnessUtxo).signSilentPaymentInput(spendKey, 1) is Either.Left)
+        val p2pkh = prevTx(Script.pay2pkh(spendKey.publicKey()), 6)
+        assertCannotSign(spendPsbt(p2pkh, nonWitnessInput(p2pkh)).signSilentPaymentInput(spendKey, 0), "not P2TR")
+        assertTrue(spendPsbt(p2pkh, nonWitnessInput(p2pkh)).signSilentPaymentInput(spendKey, 1) is Either.Left)
     }
+
+    @Test
+    fun silentPaymentSpendDoesNotNeedAWitnessUtxo() {
+        // The previous transaction describes the output just as well, and the tweak is still not for the generic signer.
+        val spendKey = key(14)
+        val prev = receivedOutput(spendKey)
+        val psbt = spendPsbt(prev, nonWitnessInput(prev))
+        assertEquals(Either.Left(UpdateFailure.SilentPaymentSpendKeyRequired(0)), psbt.sign(spendKey, 0))
+        assertSpends(psbt, prev, spendKey)
+    }
+
+    private fun nonWitnessInput(prev: Transaction) = Input.NonWitnessInput.PartiallySignedNonWitnessInput(
+        prev, 0, null, emptyMap(), emptyMap(), null, emptySet(), emptySet(), emptySet(), emptySet(), listOf(tweakEntry()),
+    )
 
     @Test
     fun silentPaymentSpendKeepsTheSighashPolicy() {

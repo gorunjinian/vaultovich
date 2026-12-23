@@ -234,7 +234,7 @@ sealed class Input {
         }
     }
 
-    /** An input spending a non-segwit output. */
+    /** An input described by `PSBT_IN_NON_WITNESS_UTXO` alone. It normally spends a non-segwit output, but see [PartiallySignedNonWitnessInput]. */
     sealed class NonWitnessInput : Input() {
         abstract val inputTx: Transaction
         abstract val outputIndex: Int
@@ -248,7 +248,13 @@ sealed class Input {
         override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf()
         override val taprootInternalKey: XonlyPublicKey? = null
 
-        /** A partially signed non-segwit input. More signatures may need to be added before it can be finalized. */
+        /**
+         * A partially signed input without `PSBT_IN_WITNESS_UTXO`. More signatures may need to be added before it can be finalized.
+         *
+         * BIP-174 allows this for segwit outputs too, so the class doesn't tell which kind of output is spent: the script does.
+         * [Psbt.sign] and [Psbt.finalizeWitnessInput] go by the script, and turn such an input into a [WitnessInput].
+         * The witness script and taproot fields are there for those inputs only.
+         */
         data class PartiallySignedNonWitnessInput(
             override val inputTx: Transaction,
             override val outputIndex: Int,
@@ -260,10 +266,30 @@ sealed class Input {
             override val sha256: Set<ByteVector>,
             override val hash160: Set<ByteVector>,
             override val hash256: Set<ByteVector>,
-            override val unknown: List<DataEntry>
+            override val unknown: List<DataEntry>,
+            override val witnessScript: List<ScriptElt>? = null,
+            override val taprootKeySignature: ByteVector? = null,
+            override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf(),
+            override val taprootInternalKey: XonlyPublicKey? = null
         ) : NonWitnessInput() {
             override val scriptSig: List<ScriptElt>? = null
             override val scriptWitness: ScriptWitness? = null
+
+            /**
+             * This input as a [WitnessInput], if the output it spends is a witness program, natively or behind the redeem
+             * script it hashes; null otherwise. The output comes from [inputTx], which must be the transaction [outPoint] names.
+             */
+            internal fun toWitnessInput(outPoint: OutPoint): WitnessInput.PartiallySignedWitnessInput? {
+                if (inputTx.txid != outPoint.txid) return null
+                val txOut = inputTx.txOut.getOrNull(outPoint.index.toInt()) ?: return null
+                val isWitness = Script.isNativeWitnessScript(txOut.publicKeyScript) ||
+                    (redeemScript != null && Script.isNativeWitnessScript(redeemScript) && txOut.publicKeyScript.contentEquals(Script.write(Script.pay2sh(redeemScript))))
+                if (!isWitness) return null
+                return WitnessInput.PartiallySignedWitnessInput(
+                    txOut, inputTx, sighashType, partialSigs, derivationPaths, redeemScript, witnessScript, ripemd160, sha256, hash160, hash256,
+                    taprootKeySignature, taprootDerivationPaths, taprootInternalKey, unknown
+                )
+            }
         }
 
         /** A fully signed non-segwit input. */
@@ -504,7 +530,7 @@ internal fun createInput(
         nonWitnessUtxo != null && scriptSig != null && emptied -> Input.NonWitnessInput.FinalizedNonWitnessInput(nonWitnessUtxo, txIn.outPoint.index.toInt(), scriptSig, ripemd160, sha256, hash160, hash256, unknown)
         (scriptSig != null || scriptWitness != null) && emptied -> Input.FinalizedInputWithoutUtxo(scriptWitness, scriptSig, ripemd160, sha256, hash160, hash256, unknown)
         witnessUtxo != null -> Input.WitnessInput.PartiallySignedWitnessInput(witnessUtxo, nonWitnessUtxo, sighashType, partialSigs, derivationPaths, redeemScript, witnessScript, ripemd160, sha256, hash160, hash256, taprootKeySignature, taprootDerivationPaths, taprootInternalKey, unknown)
-        nonWitnessUtxo != null -> Input.NonWitnessInput.PartiallySignedNonWitnessInput(nonWitnessUtxo, txIn.outPoint.index.toInt(), sighashType, partialSigs, derivationPaths, redeemScript, ripemd160, sha256, hash160, hash256, unknown)
+        nonWitnessUtxo != null -> Input.NonWitnessInput.PartiallySignedNonWitnessInput(nonWitnessUtxo, txIn.outPoint.index.toInt(), sighashType, partialSigs, derivationPaths, redeemScript, ripemd160, sha256, hash160, hash256, unknown, witnessScript, taprootKeySignature, taprootDerivationPaths, taprootInternalKey)
         else -> Input.PartiallySignedInputWithoutUtxo(sighashType, derivationPaths, ripemd160, sha256, hash160, hash256, taprootKeySignature, taprootDerivationPaths, taprootInternalKey, unknown)
         // @formatter:on
     }

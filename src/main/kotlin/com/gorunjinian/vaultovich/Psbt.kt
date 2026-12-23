@@ -107,8 +107,10 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     }
 
     /** @param isSpendKey whether the caller vouched that [priv] is a silent payment spend key, which `PSBT_IN_SP_TWEAK` applies to. */
-    private fun sign(priv: PrivateKey, inputIndex: Int, input: Input, global: Global, policy: SignPolicy, isSpendKey: Boolean): Either<UpdateFailure, Pair<Input, ByteVector>> {
+    private fun sign(priv: PrivateKey, inputIndex: Int, declaredInput: Input, global: Global, policy: SignPolicy, isSpendKey: Boolean): Either<UpdateFailure, Pair<Input, ByteVector>> {
         val txIn = global.tx.txIn[inputIndex]
+        // The spent script decides which digest applies, not the utxo field that describes it (BIP-143, BIP-341).
+        val input = declaredInput.resolveWitnessInput(txIn.outPoint)
         checkSilentPaymentRules(inputIndex, input)?.let { return Either.Left(it) }
         return when (input) {
             is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotSignInput(inputIndex, "cannot sign: input hasn't been updated with utxo data"))
@@ -140,7 +142,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
             }
             is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> {
                 if (isSpendKey) {
-                    Either.Left(UpdateFailure.CannotSignInput(inputIndex, "a silent payment input must have PSBT_IN_WITNESS_UTXO"))
+                    Either.Left(UpdateFailure.CannotSignInput(inputIndex, "not a silent payment: the output is not P2TR"))
                 } else if (input.hasSilentPaymentTweak) {
                     Either.Left(UpdateFailure.SilentPaymentSpendKeyRequired(inputIndex))
                 } else if (input.inputTx.txid != txIn.outPoint.txid) {
@@ -157,6 +159,10 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
 
         }
     }
+
+    /** A segwit input that has only `PSBT_IN_NON_WITNESS_UTXO`, as a witness input; any other input unchanged. */
+    private fun Input.resolveWitnessInput(outPoint: OutPoint): Input =
+        (this as? Input.NonWitnessInput.PartiallySignedNonWitnessInput)?.toWitnessInput(outPoint) ?: this
 
     /**
      * BIP-375 signer rules, applied whenever an output carries `PSBT_OUT_SP_V0_INFO`:
@@ -398,7 +404,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
      */
     fun finalizeWitnessInput(inputIndex: Int, scriptWitness: ScriptWitness): Either<UpdateFailure, Psbt> {
         if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
-        return when (val input = inputs[inputIndex]) {
+        return when (val input = inputs[inputIndex].resolveWitnessInput(global.tx.txIn[inputIndex].outPoint)) {
             is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is missing utxo details"))
             is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is a non-segwit input"))
             is Input.WitnessInput.PartiallySignedWitnessInput -> {
@@ -434,7 +440,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
      */
     fun finalizeNonWitnessInput(inputIndex: Int, scriptSig: List<ScriptElt>): Either<UpdateFailure, Psbt> {
         if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
-        return when (val input = inputs[inputIndex]) {
+        return when (val input = inputs[inputIndex].resolveWitnessInput(global.tx.txIn[inputIndex].outPoint)) {
             is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is missing utxo details"))
             is Input.WitnessInput.PartiallySignedWitnessInput -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is a segwit input"))
             is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> {
