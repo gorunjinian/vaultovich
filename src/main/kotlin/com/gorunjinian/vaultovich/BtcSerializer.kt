@@ -54,6 +54,21 @@ abstract class BtcSerializer<T> {
     open fun read(input: ByteArray): T = read(input, Protocol.PROTOCOL_VERSION)
 
     /**
+     * read a message that must take up the whole byte array, where [read] ignores any bytes that follow the message
+     *
+     * @param input serialized message
+     * @return a deserialized message
+     */
+    fun readFully(input: ByteArray, protocolVersion: Long): T {
+        val stream = ByteArrayInput(input)
+        val message = read(stream, protocolVersion)
+        require(stream.availableBytes == 0) { "${stream.availableBytes} unexpected bytes after the end of the message" }
+        return message
+    }
+
+    fun readFully(input: ByteArray): T = readFully(input, Protocol.PROTOCOL_VERSION)
+
+    /**
      * read a message from a hex string
      *
      * @param input message binary data in hex format

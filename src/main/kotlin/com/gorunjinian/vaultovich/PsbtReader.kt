@@ -33,8 +33,9 @@ internal object PsbtReader {
             // PSBT v2 (BIP-370) has no global unsigned tx; it carries the transaction across
             // per-input/output fields. Detect the version up front and hand off to the v2
             // reader, leaving the v0 path below completely unchanged.
-            val psbtVersion = globalMap.find { it.key.size() == 1 && it.key[0] == 0xfb.toByte() }?.let { entry ->
+            val psbtVersion = globalMap.findSingle(0xfb)?.let { entry ->
                 when {
+                    entry.key.size() != 1 -> return Either.Left(ParseFailure.InvalidPsbtVersion("version key must contain exactly 1 byte"))
                     entry.value.size() != 4 -> return Either.Left(ParseFailure.InvalidPsbtVersion("version must contain exactly 4 bytes"))
                     else -> Pack.int32LE(entry.value.bytes).toUInt().toLong()
                 }
@@ -47,25 +48,13 @@ internal object PsbtReader {
             val (known, unknown) = globalMap.partition { keyTypes.contains(it.key[0]) }
             if (unknown.any(Bip374Fields::isGlobalSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
             PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.global)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
-            val version = known.find { it.key[0] == 0xfb.toByte() }?.let {
-                when {
-                    it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidPsbtVersion("version key must contain exactly 1 byte"))
-                    it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidPsbtVersion("version must contain exactly 4 bytes"))
-                    else -> {
-                        val v = Pack.int32LE(it.value.bytes).toUInt().toLong()
-                        when {
-                            v > Psbt.Version -> return Either.Left(ParseFailure.UnsupportedPsbtVersion(v))
-                            else -> v
-                        }
-                    }
-                }
-            } ?: 0L
-            val tx = known.find { it.key[0] == 0x00.toByte() }?.let {
+            if (unknown.haveKeyData(keylessGlobalTypes)) return Either.Left(ParseFailure.InvalidContent)
+            val tx = known.findSingle(0x00)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidGlobalTx("global tx key must contain exactly 1 byte"))
                     else -> {
                         val tx = try {
-                            Transaction.read(it.value.bytes, Protocol.PROTOCOL_VERSION or Transaction.SERIALIZE_TRANSACTION_NO_WITNESS)
+                            Transaction.readFully(it.value.bytes, Protocol.PROTOCOL_VERSION or Transaction.SERIALIZE_TRANSACTION_NO_WITNESS)
                         } catch (e: Exception) {
                             return Either.Left(ParseFailure.InvalidGlobalTx(e.message ?: "failed to parse transaction"))
                         }
@@ -102,7 +91,7 @@ internal object PsbtReader {
                     }
                 }
             }
-            Global(version, tx, xpubs, unknown, explicitVersion = known.any { it.key[0] == 0xfb.toByte() })
+            Global(psbtVersion, tx, xpubs, unknown, explicitVersion = known.any { it.key[0] == 0xfb.toByte() })
         }
 
         /********** Inputs **********/
@@ -117,12 +106,13 @@ internal object PsbtReader {
             val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) }
             if (unknown.any(Bip374Fields::isInputSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
             PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.input)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
-            val nonWitnessUtxo = known.find { it.key[0] == 0x00.toByte() }?.let {
+            if (unknown.haveKeyData(keylessInputTypes)) return Either.Left(ParseFailure.InvalidTxInput(KEY_DATA_NOT_ALLOWED))
+            val nonWitnessUtxo = known.findSingle(0x00)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo key must contain exactly 1 byte"))
                     else -> {
                         val inputTx = try {
-                            Transaction.read(it.value.bytes)
+                            Transaction.readFully(it.value.bytes)
                         } catch (e: Exception) {
                             return Either.Left(ParseFailure.InvalidTxInput(e.message ?: "failed to parse transaction"))
                         }
@@ -134,12 +124,12 @@ internal object PsbtReader {
                     }
                 }
             }
-            val witnessUtxo = known.find { it.key[0] == 0x01.toByte() }?.let {
+            val witnessUtxo = known.findSingle(0x01)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("witness utxo key must contain exactly 1 byte"))
                     else -> {
                         val txOut = try {
-                            TxOut.read(it.value.bytes)
+                            TxOut.readFully(it.value.bytes)
                         } catch (e: Exception) {
                             return Either.Left(ParseFailure.InvalidTxInput(e.message ?: "failed to parse transaction output"))
                         }
@@ -155,20 +145,20 @@ internal object PsbtReader {
                     else -> PublicKey(it.key.drop(1)) to it.value
                 }
             }.toMap()
-            val sighashType = known.find { it.key[0] == 0x03.toByte() }?.let {
+            val sighashType = known.findSingle(0x03)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("sighash type key must contain exactly 1 byte"))
                     it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidTxInput("sighash type must contain exactly 4 bytes"))
                     else -> Pack.int32LE(it.value.bytes)
                 }
             }
-            val redeemScript = known.find { it.key[0] == 0x04.toByte() }?.let {
+            val redeemScript = known.findSingle(0x04)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("redeem script key must contain exactly 1 byte"))
                     else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse redeem script")) }
                 }
             }
-            val witnessScript = known.find { it.key[0] == 0x05.toByte() }?.let {
+            val witnessScript = known.findSingle(0x05)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("witness script key must contain exactly 1 byte"))
                     else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse witness script")) }
@@ -187,23 +177,23 @@ internal object PsbtReader {
                     }
                 }
             }.toMap()
-            val scriptSig = known.find { it.key[0] == 0x07.toByte() }?.let {
+            val scriptSig = known.findSingle(0x07)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("script sig key must contain exactly 1 byte"))
                     else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse script sig")) }
                 }
             }
-            val scriptWitness = known.find { it.key[0] == 0x08.toByte() }?.let {
+            val scriptWitness = known.findSingle(0x08)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("script witness key must contain exactly 1 byte"))
                     else -> try {
-                        ScriptWitness.read(it.value.bytes)
+                        ScriptWitness.readFully(it.value.bytes)
                     } catch (e: Exception) {
                         return Either.Left(ParseFailure.InvalidTxInput(e.message ?: "failed to parse script witness"))
                     }
                 }
             }
-            val taprootKeySignature = known.find { it.key[0] == 0x13.toByte() }?.let {
+            val taprootKeySignature = known.findSingle(0x13)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("taproot keypath signature key must contain exactly 1 byte"))
                     it.value.size() != 64 && it.value.size() != 65 -> return Either.Left(ParseFailure.InvalidTxInput("taproot keypath signature must contain 64 or 65 bytes"))
@@ -220,7 +210,7 @@ internal object PsbtReader {
                     }
                 }
             }.toMap()
-            val taprootInternalKey = known.find { it.key[0] == 0x17.toByte() }?.let {
+            val taprootInternalKey = known.findSingle(0x17)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("taproot internal key entry must have an empty key"))
                     it.value.size() != 32 -> return Either.Left(ParseFailure.InvalidTxInput("taproot internal key entry must have a 32 bytes value"))
@@ -289,13 +279,14 @@ internal object PsbtReader {
             val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) }
             if (unknown.any(Bip374Fields::isOutputSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
             PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.output)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
-            val redeemScript = known.find { it.key[0] == 0x00.toByte() }?.let {
+            if (unknown.haveKeyData(keylessOutputTypes)) return Either.Left(ParseFailure.InvalidTxOutput(KEY_DATA_NOT_ALLOWED))
+            val redeemScript = known.findSingle(0x00)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("redeem script key must contain exactly 1 byte"))
                     else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxOutput("failed to parse redeem script")) }
                 }
             }
-            val witnessScript = known.find { it.key[0] == 0x01.toByte() }?.let {
+            val witnessScript = known.findSingle(0x01)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("witness script key must contain exactly 1 byte"))
                     else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxOutput("failed to parse witness script")) }
@@ -314,7 +305,7 @@ internal object PsbtReader {
                     }
                 }
             }.toMap()
-            val taprootInternalKey = known.find { it.key[0] == 0x05.toByte() }?.let {
+            val taprootInternalKey = known.findSingle(0x05)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("taproot internal key entry must have an empty key"))
                     it.value.size() != 32 -> return Either.Left(ParseFailure.InvalidTxOutput("taproot internal key entry must have a 32 bytes value"))
@@ -356,14 +347,15 @@ internal object PsbtReader {
         psbtVersion: Long
     ): Either<ParseFailure, Psbt> {
         if (psbtVersion > 2L) return Either.Left(ParseFailure.UnsupportedPsbtVersion(psbtVersion))
-        if (globalMap.any { it.key.size() == 1 && it.key[0] == 0x00.toByte() }) {
+        if (globalMap.any { it.key[0] == 0x00.toByte() }) {
             return Either.Left(ParseFailure.InvalidGlobalTx("PSBT_GLOBAL_UNSIGNED_TX is not allowed in PSBTv2"))
         }
 
 val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         val (knownGlobal, unknownGlobal) = globalMap.partition { globalKeyTypes.contains(it.key[0]) }
+        if (unknownGlobal.haveKeyData(keylessGlobalTypes)) return Either.Left(ParseFailure.InvalidContent)
 
-        val txVersion = knownGlobal.find { it.key[0] == 0x02.toByte() }?.let {
+        val txVersion = knownGlobal.findSingle(0x02)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidGlobalTx("tx version key must contain exactly 1 byte"))
                 it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidGlobalTx("tx version must contain exactly 4 bytes"))
@@ -371,8 +363,9 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
             }
         } ?: return Either.Left(ParseFailure.InvalidGlobalTx("PSBT_GLOBAL_TX_VERSION is required in PSBTv2"))
 
-        val fallbackLocktime = knownGlobal.find { it.key[0] == 0x03.toByte() }?.let {
+        val fallbackLocktime = knownGlobal.findSingle(0x03)?.let {
             when {
+                it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidGlobalTx("fallback locktime key must contain exactly 1 byte"))
                 it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidGlobalTx("fallback locktime must contain exactly 4 bytes"))
                 else -> Pack.int32LE(it.value.bytes).toUInt().toLong()
             }
@@ -381,19 +374,24 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         // Every input and output map takes at least its 0x00 separator byte, so a count above the remaining bytes is
         // bogus. Checking before narrowing to Int stops a count of 2^32 or more from wrapping to a small one, and a
         // count near 2^31 from pre-sizing a list whose OutOfMemoryError would escape the Either API.
-        fun readCount(entry: DataEntry): Int? = runCatching { BtcSerializer.varint(ByteArrayInput(entry.value.toByteArray())) }
-            .getOrNull()?.takeIf { it <= input.availableBytes.toULong() }?.toInt()
+        fun readCount(entry: DataEntry): Int? {
+            if (entry.key.size() != 1) return null
+            val value = ByteArrayInput(entry.value.toByteArray())
+            val count = runCatching { BtcSerializer.varint(value) }.getOrNull() ?: return null
+            return if (value.availableBytes == 0 && count <= input.availableBytes.toULong()) count.toInt() else null
+        }
 
-        val inputCount = knownGlobal.find { it.key[0] == 0x04.toByte() }?.let {
+        val inputCount = knownGlobal.findSingle(0x04)?.let {
             readCount(it) ?: return Either.Left(ParseFailure.InvalidGlobalTx("invalid input count"))
         } ?: return Either.Left(ParseFailure.InvalidGlobalTx("PSBT_GLOBAL_INPUT_COUNT is required in PSBTv2"))
 
-        val outputCount = knownGlobal.find { it.key[0] == 0x05.toByte() }?.let {
+        val outputCount = knownGlobal.findSingle(0x05)?.let {
             readCount(it) ?: return Either.Left(ParseFailure.InvalidGlobalTx("invalid output count"))
         } ?: return Either.Left(ParseFailure.InvalidGlobalTx("PSBT_GLOBAL_OUTPUT_COUNT is required in PSBTv2"))
 
-        val txModifiable = knownGlobal.find { it.key[0] == 0x06.toByte() }?.let {
+        val txModifiable = knownGlobal.findSingle(0x06)?.let {
             when {
+                it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidGlobalTx("tx modifiable key must contain exactly 1 byte"))
                 it.value.size() != 1 -> return Either.Left(ParseFailure.InvalidGlobalTx("tx modifiable must be a single byte"))
                 else -> it.value[0]
             }
@@ -543,17 +541,18 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
     private fun parseV2Input(entries: List<DataEntry>): Either<ParseFailure, ParsedV2Input> {
         val keyTypes = setOf<Byte>(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x13, 0x16, 0x17, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10)
         val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) }
-        val nonWitnessUtxo = known.find { it.key[0] == 0x00.toByte() }?.let {
+        if (unknown.haveKeyData(keylessInputTypes)) return Either.Left(ParseFailure.InvalidTxInput(KEY_DATA_NOT_ALLOWED))
+        val nonWitnessUtxo = known.findSingle(0x00)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo key must contain exactly 1 byte"))
-                else -> runCatching { Transaction.read(it.value.bytes) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse transaction")) }
+                else -> runCatching { Transaction.readFully(it.value.bytes) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse transaction")) }
                     .also { tx -> if (tx.txOut.any { o -> !o.hasValidAmount() }) return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo amount out of range")) }
             }
         }
-        val witnessUtxo = known.find { it.key[0] == 0x01.toByte() }?.let {
+        val witnessUtxo = known.findSingle(0x01)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("witness utxo key must contain exactly 1 byte"))
-                else -> runCatching { TxOut.read(it.value.bytes) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse transaction output")) }
+                else -> runCatching { TxOut.readFully(it.value.bytes) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse transaction output")) }
                     .also { o -> if (!o.hasValidAmount()) return Either.Left(ParseFailure.InvalidTxInput("witness utxo amount out of range")) }
             }
         }
@@ -563,20 +562,20 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
                 else -> PublicKey(it.key.drop(1)) to it.value
             }
         }.toMap()
-        val sighashType = known.find { it.key[0] == 0x03.toByte() }?.let {
+        val sighashType = known.findSingle(0x03)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("sighash type key must contain exactly 1 byte"))
                 it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidTxInput("sighash type must contain exactly 4 bytes"))
                 else -> Pack.int32LE(it.value.bytes)
             }
         }
-        val redeemScript = known.find { it.key[0] == 0x04.toByte() }?.let {
+        val redeemScript = known.findSingle(0x04)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("redeem script key must contain exactly 1 byte"))
                 else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse redeem script")) }
             }
         }
-        val witnessScript = known.find { it.key[0] == 0x05.toByte() }?.let {
+        val witnessScript = known.findSingle(0x05)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("witness script key must contain exactly 1 byte"))
                 else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse witness script")) }
@@ -595,19 +594,19 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
                 }
             }
         }.toMap()
-        val scriptSig = known.find { it.key[0] == 0x07.toByte() }?.let {
+        val scriptSig = known.findSingle(0x07)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("script sig key must contain exactly 1 byte"))
                 else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse script sig")) }
             }
         }
-        val scriptWitness = known.find { it.key[0] == 0x08.toByte() }?.let {
+        val scriptWitness = known.findSingle(0x08)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("script witness key must contain exactly 1 byte"))
-                else -> runCatching { ScriptWitness.read(it.value.bytes) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse script witness")) }
+                else -> runCatching { ScriptWitness.readFully(it.value.bytes) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse script witness")) }
             }
         }
-        val taprootKeySignature = known.find { it.key[0] == 0x13.toByte() }?.let {
+        val taprootKeySignature = known.findSingle(0x13)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("taproot keypath signature key must contain exactly 1 byte"))
                 it.value.size() != 64 && it.value.size() != 65 -> return Either.Left(ParseFailure.InvalidTxInput("taproot keypath signature must contain 64 or 65 bytes"))
@@ -624,7 +623,7 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
                 }
             }
         }.toMap()
-        val taprootInternalKey = known.find { it.key[0] == 0x17.toByte() }?.let {
+        val taprootInternalKey = known.findSingle(0x17)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("taproot internal key entry must have an empty key"))
                 it.value.size() != 32 -> return Either.Left(ParseFailure.InvalidTxInput("taproot internal key entry must have a 32 bytes value"))
@@ -659,21 +658,21 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
                 else -> it.value
             }
         }.toSet()
-        val prevTxid = known.find { it.key[0] == 0x0e.toByte() }?.let {
+        val prevTxid = known.findSingle(0x0e)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("previous txid key must contain exactly 1 byte"))
                 it.value.size() != 32 -> return Either.Left(ParseFailure.InvalidTxInput("previous txid must contain exactly 32 bytes"))
                 else -> it.value.toByteArray().byteVector32()
             }
         }
-        val prevIndex = known.find { it.key[0] == 0x0f.toByte() }?.let {
+        val prevIndex = known.findSingle(0x0f)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("output index key must contain exactly 1 byte"))
                 it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidTxInput("output index must contain exactly 4 bytes"))
                 else -> Pack.int32LE(it.value.bytes).toUInt().toLong()
             }
         }
-        val sequence = known.find { it.key[0] == 0x10.toByte() }?.let {
+        val sequence = known.findSingle(0x10)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("sequence key must contain exactly 1 byte"))
                 it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidTxInput("sequence must contain exactly 4 bytes"))
@@ -692,13 +691,14 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
     private fun parseV2Output(entries: List<DataEntry>): Either<ParseFailure, ParsedV2Output> {
         val keyTypes = setOf<Byte>(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07)
         val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) }
-        val redeemScript = known.find { it.key[0] == 0x00.toByte() }?.let {
+        if (unknown.haveKeyData(keylessOutputTypes)) return Either.Left(ParseFailure.InvalidTxOutput(KEY_DATA_NOT_ALLOWED))
+        val redeemScript = known.findSingle(0x00)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("redeem script key must contain exactly 1 byte"))
                 else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxOutput("failed to parse redeem script")) }
             }
         }
-        val witnessScript = known.find { it.key[0] == 0x01.toByte() }?.let {
+        val witnessScript = known.findSingle(0x01)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("witness script key must contain exactly 1 byte"))
                 else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxOutput("failed to parse witness script")) }
@@ -717,20 +717,20 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
                 }
             }
         }.toMap()
-        val amount = known.find { it.key[0] == 0x03.toByte() }?.let {
+        val amount = known.findSingle(0x03)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("amount key must contain exactly 1 byte"))
                 it.value.size() != 8 -> return Either.Left(ParseFailure.InvalidTxOutput("amount must contain exactly 8 bytes"))
                 else -> Pack.int64LE(it.value.bytes)
             }
         }
-        val script = known.find { it.key[0] == 0x04.toByte() }?.let {
+        val script = known.findSingle(0x04)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("script key must contain exactly 1 byte"))
                 else -> it.value
             }
         }
-        val taprootInternalKey = known.find { it.key[0] == 0x05.toByte() }?.let {
+        val taprootInternalKey = known.findSingle(0x05)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("taproot internal key entry must have an empty key"))
                 it.value.size() != 32 -> return Either.Left(ParseFailure.InvalidTxOutput("taproot internal key entry must have a 32 bytes value"))
@@ -787,6 +787,29 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         }
     }
 
+
+    /**
+     * The entry of a type that has no key data, so that a map can hold only one. BIP-174: "any key that has no data
+     * except for the type specifier must only have the type specifier in the key". An entry that breaks this is not a
+     * duplicate of the valid one, its key being different, so it is returned first for the caller's key check to refuse.
+     */
+    private fun List<DataEntry>.findSingle(keyType: Int): DataEntry? {
+        val entries = filter { it.key[0] == keyType.toByte() }
+        return entries.firstOrNull { it.key.size() != 1 } ?: entries.firstOrNull()
+    }
+
+    /*
+     * Types without key data that stay in `unknown` and are read from there: PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE;
+     * PSBT_IN_REQUIRED_TIME_LOCKTIME, PSBT_IN_REQUIRED_HEIGHT_LOCKTIME, PSBT_IN_TAP_MERKLE_ROOT and PSBT_IN_SP_TWEAK;
+     * PSBT_OUT_SP_V0_INFO and PSBT_OUT_SP_V0_LABEL. Those accessors look for a one-byte key, so an entry with a longer
+     * one would be silently ignored. Types the library doesn't read are passed through as they are.
+     */
+    private val keylessGlobalTypes = setOf<Byte>(0x09)
+    private val keylessInputTypes = setOf<Byte>(0x11, 0x12, 0x18, 0x20)
+    private val keylessOutputTypes = setOf<Byte>(0x09, 0x0a)
+    private const val KEY_DATA_NOT_ALLOWED = "a key without data must contain exactly 1 byte"
+
+    private fun List<DataEntry>.haveKeyData(keylessTypes: Set<Byte>): Boolean = any { it.key.size() != 1 && it.key[0] in keylessTypes }
 
     private sealed class ReadEntryFailure {
         object DuplicateKeys : ReadEntryFailure()
