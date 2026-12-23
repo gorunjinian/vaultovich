@@ -20,7 +20,7 @@ Android dependencies. It parses, derives, signs and serialises — nothing else.
 | Signing | BIP-143 SegWit v0 sighash, BIP-341/342 Taproot sighash, BIP-340 Schnorr |
 | PSBT | BIP-174 (v0), BIP-370 (v2), BIP-371 Taproot fields |
 | Messages | BIP-137 ECDSA message signing, BIP-322 generic signed messages |
-| Silent payments | BIP-352 send/receive/spend, BIP-374 DLEQ proofs, BIP-375 PSBT fields |
+| Silent payments | BIP-352 send/receive/spend, BIP-374 DLEQ proofs, BIP-375 and BIP-376 PSBT fields |
 | Multisig | Output descriptors, MuSig2 key aggregation and nonce handling |
 
 ## Installation
@@ -56,6 +56,10 @@ val address = Bitcoin.computeP2WpkhAddress(account.publicKey, Block.LivenetGenes
 val psbt = Psbt.read(psbtBytes).right!!
 val signed = psbt.sign(privateKey, inputIndex).right!!.psbt
 val relaxed = psbt.sign(privateKey, inputIndex, SignPolicy(trustWitnessUtxo = true))
+
+// Spend a received silent payment (BIP-376). sign() refuses an input that carries PSBT_IN_SP_TWEAK:
+// the tweak is the host's choice, so it is only ever added to the key you name as your spend key.
+val spent = psbt.signSilentPaymentInput(spendKey, inputIndex)
 
 // Decide which outputs are ours (change) before showing a transaction. The script is rebuilt
 // from the account xpub the device holds; a host-supplied fingerprint or path proves nothing.
