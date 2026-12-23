@@ -8,6 +8,7 @@ import com.gorunjinian.vaultovich.silentpayments.hasSilentPaymentOutputs
 import com.gorunjinian.vaultovich.silentpayments.hasSilentPaymentTweak
 import com.gorunjinian.vaultovich.silentpayments.isSilentPaymentOutput
 import com.gorunjinian.vaultovich.silentpayments.silentPaymentTweak
+import com.gorunjinian.vaultovich.silentpayments.verifySilentPaymentOutputs
 import com.gorunjinian.vaultovich.utils.Either
 import kotlin.jvm.JvmField
 import kotlin.jvm.JvmStatic
@@ -59,6 +60,9 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
      * what it expects.
      *
      * An input that carries `PSBT_IN_SP_TWEAK` is refused, see [signSilentPaymentInput].
+     *
+     * This does not check that silent payment outputs pay the addresses in `PSBT_OUT_SP_V0_INFO`. Call
+     * [verifySilentPaymentOutputs] once before signing the inputs, unless you derived the scripts yourself.
      *
      * @param priv private key used to sign the input.
      * @param inputIndex index of the input that should be signed.
@@ -453,6 +457,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
 
     /**
      * Implements the PSBT extractor role: extracts a valid transaction from the psbt data.
+     * If it has silent payment outputs, they must pass [verifySilentPaymentOutputs] (BIP-375).
      *
      * @return a fully signed, ready-to-broadcast transaction.
      */
@@ -476,7 +481,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
         val finalTx = global.tx.copy(txIn = finalTxsIn)
         return try {
             Transaction.correctlySpends(finalTx, utxos.toMap(), ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS)
-            Either.Right(finalTx)
+            verifySilentPaymentOutputs().map { finalTx }
         } catch (_: Exception) {
             Either.Left(UpdateFailure.CannotExtractTx("extracted transaction doesn't pass standard script validation"))
         }

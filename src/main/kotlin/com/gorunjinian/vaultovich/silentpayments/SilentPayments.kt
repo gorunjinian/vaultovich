@@ -253,7 +253,19 @@ object SilentPayments {
             FailureReason.NO_RECIPIENTS, "no silent payment recipients"
         )
         val a = summedPrivateKey(eligibleKeys)
-        val sumPublicKey = a.publicKey()
+        return deriveOutputs(a.publicKey(), allOutpoints, recipients) { scanPubKey -> ecdhShare(a, scanPubKey) }
+    }
+
+    /**
+     * The derivation itself, from public data: the sum of the eligible input public keys and, for each scan key, the
+     * [ecdhShare] `a · B_scan`. Without the private keys, only a DLEQ proof shows that a share is right.
+     */
+    internal fun deriveOutputs(
+        sumPublicKey: PublicKey,
+        allOutpoints: List<OutPoint>,
+        recipients: List<RecipientKeys>,
+        ecdhShare: (PublicKey) -> PublicKey
+    ): List<DerivedOutput> {
         val outpointL = smallestOutpoint(allOutpoints)
         val hash = inputHash(outpointL, sumPublicKey)
 
@@ -269,7 +281,7 @@ object SilentPayments {
                 FailureReason.GROUP_EXCEEDS_KMAX, "silent payment recipient group exceeds K_MAX ($K_MAX)"
             )
             val scanPubKey = recipients[indices.first()].scanPubKey
-            val secret = sharedSecret(hash, a, scanPubKey)
+            val secret = ecdhShare(scanPubKey) * PrivateKey(hash)
             val ordered = indices.sortedWith { i, j -> compareUnsigned(recipients[i].spendPubKey.value, recipients[j].spendPubKey.value) }
             ordered.forEachIndexed { k, recipientIndex ->
                 val key = outputKey(recipients[recipientIndex].spendPubKey, secret, k)

@@ -416,6 +416,13 @@ sealed class UpdateFailure {
     data class SilentPaymentRuleViolation(val index: Int, val reason: String) : UpdateFailure()
 
     /**
+     * An output with `PSBT_OUT_SP_V0_INFO` doesn't pay the silent payment address it names, or the PSBT lacks the ECDH shares
+     * and DLEQ proofs that would show it does. [reason] says which. See
+     * [verifySilentPaymentOutputs][com.gorunjinian.vaultovich.silentpayments.verifySilentPaymentOutputs].
+     */
+    data class SilentPaymentOutputsNotVerified(val reason: String) : UpdateFailure()
+
+    /**
      * The input carries `PSBT_IN_SP_TWEAK`: it spends a received silent payment, and BIP-376 adds that tweak to the
      * wallet's spend key. [Psbt.sign] can't tell whether the key it was given is one, so it refuses. Pass the spend key
      * to [Psbt.signSilentPaymentInput] instead.

@@ -107,6 +107,10 @@ data class PublicKey(@JvmField val value: ByteVector) {
         @JvmField
         val Generator: PublicKey = parse(Hex.decode("0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8"))
 
+        /** The sum of [keys], or null if it is the point at infinity. Intermediate sums may be. */
+        internal fun combine(keys: List<PublicKey>): PublicKey? =
+            runCatching { Secp256k1.pubKeyCombine(keys.map { it.value.toByteArray() }.toTypedArray()) }.getOrNull()?.let { PublicKey(compress(it)) }
+
         @JvmStatic
         fun parse(pub: ByteArray): PublicKey = PublicKey(compress(pub))
 

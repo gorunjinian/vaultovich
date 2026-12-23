@@ -57,14 +57,16 @@ object SilentPaymentInputs {
      * than one item) is stripped first, per drongo `SilentPaymentUtils.java:70-72`.
      */
     private fun isNumsScriptPathSpend(witnessStack: List<ByteVector>): Boolean {
+        val (_, controlBlock) = scriptPathLeaf(witnessStack) ?: return false
+        return controlBlock.size() >= 33 && controlBlock.slice(1, 33) == NUMS_H
+    }
+
+    /** The leaf script and control block of a taproot script-path witness, or null for a key-path one. */
+    internal fun scriptPathLeaf(witnessStack: List<ByteVector>): Pair<ByteVector, ByteVector>? {
         var stack = witnessStack
         if (stack.size > 1 && stack.last().size() > 0 && stack.last()[0] == 0x50.toByte()) {
             stack = stack.dropLast(1)
         }
-        if (stack.size <= 1) return false
-        val controlBlock = stack.last().toByteArray()
-        if (controlBlock.size < 33) return false
-        val internalKey = controlBlock.copyOfRange(1, 33)
-        return internalKey.contentEquals(NUMS_H.toByteArray())
+        return if (stack.size <= 1) null else stack[stack.size - 2] to stack.last()
     }
 }
