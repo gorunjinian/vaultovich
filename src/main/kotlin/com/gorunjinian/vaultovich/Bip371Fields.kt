@@ -11,6 +11,9 @@ package com.gorunjinian.vaultovich
  * matching writer branch would silently drop it from every signed PSBT, so prefer this.
  */
 object Bip371Fields {
+    /** `PSBT_IN_TAP_SCRIPT_SIG`: keyed by x-only key and leaf hash, value = a 64 or 65-byte script-path signature. */
+    const val PSBT_IN_TAP_SCRIPT_SIG: Byte = 0x14
+
     /**
      * `PSBT_IN_TAP_MERKLE_ROOT`: empty key, value = the 32-byte root of the taproot script tree the
      * spent output commits to. Its presence means the output is *not* a plain BIP-86 key-path

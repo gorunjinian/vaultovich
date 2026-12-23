@@ -21,6 +21,7 @@ import com.gorunjinian.vaultovich.Script
 import com.gorunjinian.vaultovich.ScriptElt
 import com.gorunjinian.vaultovich.ScriptTree
 import com.gorunjinian.vaultovich.ScriptWitness
+import com.gorunjinian.vaultovich.SignPolicy
 import com.gorunjinian.vaultovich.Transaction
 import com.gorunjinian.vaultovich.TxHash
 import com.gorunjinian.vaultovich.TxIn
@@ -132,7 +133,7 @@ class SilentPaymentVerificationTest {
             "output scripts: k values assigned to wrong output indices with three sp outputs (same scan / spend keys)" to "output 1 does not pay its silent payment address",
             "output scripts: PSBT_OUT_SCRIPT set for sp output when the eligible input keys sum to the point at infinity" to "point at infinity",
         )
-        // The rest break the signer's rules on sighash types and modifiable flags (#11), with correct output scripts.
+        // The rest break the signer's rules on sighash types and modifiable flags, with correct output scripts: see below.
         val refused = vectors.filter { !it.valid && it.task == "fail_sign" && it.description in expected }
         assertEquals(expected.size, refused.size)
         for (vector in refused) {
@@ -143,6 +144,48 @@ class SilentPaymentVerificationTest {
         assertEquals(9, others.size)
         assertTrue(others.all { it.description.contains("SIGHASH") || it.description.contains("MODIFIABLE") })
         others.forEach { read(it).verifySilentPaymentOutputs().value(it.description) }
+    }
+
+    @Test
+    fun signRefusesTheVectorsThatBreakTheSignersRules() {
+        val expected = mapOf(
+            "non-SIGHASH_ALL signature on input with sp output" to "input 0 has sighash type 2",
+            "non-SIGHASH_ALL signature on input with sp output and PSBT_IN_SIGHASH_TYPE omitted" to "input 0 has a signature",
+            "non-SIGHASH_ALL signature on ineligible input with sp output" to "input 1 has sighash type 2",
+            "non-SIGHASH_ALL signature on ineligible input with sp output and PSBT_IN_SIGHASH_TYPE omitted" to "input 1 has a signature",
+            "SIGHASH_NONE signature on taproot input with sp output" to "input 0 has sighash type 2",
+            "SIGHASH_NONE signature on taproot input with sp output and PSBT_IN_SIGHASH_TYPE omitted" to "input 0 has a signature",
+            "SIGHASH_ALL|ANYONECANPAY sighash type on input with sp output" to "input 0 has sighash type 129",
+            "SIGHASH_DEFAULT sighash type on non-taproot input with sp output" to "input 0 has sighash type 0",
+            "PSBT_GLOBAL_TX_MODIFIABLE Inputs/Outputs Modifiable flags not cleared when PSBT_OUT_SCRIPT set for sp output" to "modifiable",
+            "segwit version greater than 1 in transaction inputs with sp output" to "input 0 spends a segwit version 2 output",
+            "segwit version greater than 1 supplied via PSBT_IN_NON_WITNESS_UTXO when PSBT_OUT_SCRIPT not set for sp output" to "output 0 has no script yet",
+            "input signed before every sp output has PSBT_OUT_SCRIPT" to "has no script yet",
+        )
+        val eligibility = vectors.filter { it.description.startsWith("input eligibility: ") }
+        assertEquals(expected.keys, eligibility.map { it.description.removePrefix("input eligibility: ") }.toSet())
+        for (vector in eligibility) {
+            val psbt = read(vector)
+            for (i in psbt.inputs.indices) {
+                val failure = (psbt.sign(key(1), i, SignPolicy.Permissive) as Either.Left).value
+                assertTrue("${vector.description}: $failure", failure is UpdateFailure.SilentPaymentRuleViolation && failure.index == i)
+                val reason = (failure as UpdateFailure.SilentPaymentRuleViolation).reason
+                assertTrue("${vector.description}: $reason", reason.contains(expected.getValue(vector.description.removePrefix("input eligibility: "))))
+            }
+        }
+    }
+
+    @Test
+    fun theSignersRulesAllowEveryValidVector() {
+        for (vector in vectors.filter { it.valid && it.description != unreadable }) {
+            val psbt = read(vector)
+            val hasScripts = psbt.global.tx.txOut.none { it.publicKeyScript.isEmpty() }
+            for (i in psbt.inputs.indices) {
+                // The key is not one of the vector's, so signing fails, but later and for that reason.
+                val failure = (psbt.sign(key(1), i, SignPolicy.Permissive) as Either.Left).value
+                assertEquals("${vector.description}: $failure", hasScripts, failure !is UpdateFailure.SilentPaymentRuleViolation)
+            }
+        }
     }
 
     /** Finalizes every input from the signatures the PSBT holds. */

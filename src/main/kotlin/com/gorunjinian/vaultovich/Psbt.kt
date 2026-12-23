@@ -115,7 +115,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
         val txIn = global.tx.txIn[inputIndex]
         // The spent script decides which digest applies, not the utxo field that describes it (BIP-143, BIP-341).
         val input = declaredInput.resolveWitnessInput(txIn.outPoint)
-        checkSilentPaymentRules(inputIndex, input)?.let { return Either.Left(it) }
+        checkSilentPaymentRules(inputIndex)?.let { return Either.Left(it) }
         return when (input) {
             is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotSignInput(inputIndex, "cannot sign: input hasn't been updated with utxo data"))
             is Input.WitnessInput.PartiallySignedWitnessInput -> {
@@ -168,30 +168,41 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     private fun Input.resolveWitnessInput(outPoint: OutPoint): Input =
         (this as? Input.NonWitnessInput.PartiallySignedNonWitnessInput)?.toWitnessInput(outPoint) ?: this
 
+    /** Whether every signature on this input has the type `PSBT_IN_SIGHASH_TYPE` states, if it states one. */
+    private val Input.signaturesMatchSighashType: Boolean
+        get() = sighashType == null || signatureSighashTypes.all { it == sighashType }
+
     /**
      * BIP-375 signer rules, applied whenever an output carries `PSBT_OUT_SP_V0_INFO`:
      *  - "All rules must be followed from PSBTv2" (the fields require exclusion in v0);
      *  - "If any output does not have PSBT_OUT_SCRIPT set, the Signer must not yet add a signature";
+     *  - whoever set the scripts "must set the Inputs Modifiable and Outputs Modifiable flags to False": another input or
+     *    output would change what the scripts have to be;
      *  - "If any input is spending an output with script using Segwit version > 1, the Signer must fail";
-     *  - "the signer must fail if the sighash type is not SIGHASH_ALL" (SIGHASH_DEFAULT is the taproot
-     *    spelling of the same commitment and is accepted).
+     *  - "A sighash type can be provided in PSBT_IN_SIGHASH_TYPE or by a signature already on the input. If a sighash type is
+     *    provided [...], the Signer must fail if the sighash type is not SIGHASH_ALL". A taproot input may use
+     *    SIGHASH_DEFAULT, which commits to the same. This goes for every input and not only the one being signed, as in the
+     *    BIP's reference validator: the scripts depend on the whole transaction.
      */
-    private fun checkSilentPaymentRules(inputIndex: Int, input: Input): UpdateFailure? {
+    private fun checkSilentPaymentRules(inputIndex: Int): UpdateFailure? {
         if (!hasSilentPaymentOutputs) return null
         fun violation(reason: String) = UpdateFailure.SilentPaymentRuleViolation(inputIndex, reason)
         if (global.version < 2) return violation("silent payment PSBTs must be version 2")
         outputs.forEachIndexed { i, output ->
             if (output.isSilentPaymentOutput && global.tx.txOut[i].publicKeyScript.isEmpty()) return violation("output $i has no script yet")
         }
+        val modifiable = global.txModifiable?.toInt() ?: 0
+        if (modifiable and (INPUTS_MODIFIABLE or OUTPUTS_MODIFIABLE) != 0) return violation("the inputs or outputs are still modifiable")
         inputs.forEachIndexed { i, other ->
             val spent = other.witnessUtxo ?: other.nonWitnessUtxo?.txOut?.getOrNull(global.tx.txIn[i].outPoint.index.toInt())
             val version = spent?.let { runCatching { Script.getWitnessVersion(Script.parse(it.publicKeyScript)) }.getOrNull() }
             if (version != null && version > 1) return violation("input $i spends a segwit version $version output")
+            val isTaproot = spent != null && Script.isPay2tr(spent.publicKeyScript)
+            val allowed = if (isTaproot) setOf(SigHash.SIGHASH_DEFAULT, SigHash.SIGHASH_ALL) else setOf(SigHash.SIGHASH_ALL)
+            val required = "but paying silent payment outputs requires SIGHASH_ALL"
+            if (other.sighashType != null && other.sighashType !in allowed) return violation("input $i has sighash type ${other.sighashType}, $required")
+            if (other.signatureSighashTypes.any { it !in allowed }) return violation("input $i has a signature of another sighash type, $required")
         }
-        val isTaproot = input.witnessUtxo?.let { runCatching { Script.isPay2tr(it.publicKeyScript) }.getOrDefault(false) } ?: false
-        val sighashType = input.sighashType ?: (if (isTaproot) SigHash.SIGHASH_DEFAULT else SigHash.SIGHASH_ALL)
-        val allowed = if (isTaproot) setOf(SigHash.SIGHASH_DEFAULT, SigHash.SIGHASH_ALL) else setOf(SigHash.SIGHASH_ALL)
-        if (sighashType !in allowed) return violation("sighash type must be SIGHASH_ALL when paying silent payment outputs")
         return null
     }
 
@@ -387,6 +398,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     /**
      * Implements the PSBT finalizer role: finalizes a given segwit input.
      * This will clear all fields from the input except the utxo, scriptSig, scriptWitness and unknown entries.
+     * It fails if the input states a sighash type and holds a signature with another one (BIP-174).
      *
      * @param outPoint input that should be finalized.
      * @param scriptWitness witness script.
@@ -401,6 +413,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     /**
      * Implements the PSBT finalizer role: finalizes a given segwit input.
      * This will clear all fields from the input except the utxo, scriptSig, scriptWitness and unknown entries.
+     * It fails if the input states a sighash type and holds a signature with another one (BIP-174).
      *
      * @param inputIndex index of the input that should be finalized.
      * @param scriptWitness witness script.
@@ -412,6 +425,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
             is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is missing utxo details"))
             is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is a non-segwit input"))
             is Input.WitnessInput.PartiallySignedWitnessInput -> {
+                if (!input.signaturesMatchSighashType) return Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, SIGHASH_MISMATCH))
                 val scriptSig = input.redeemScript?.let { script -> listOf(OP_PUSHDATA(Script.write(script))) } // p2sh-embedded segwit
                 val finalizedInput = Input.WitnessInput.FinalizedWitnessInput(input.txOut, input.nonWitnessUtxo, scriptWitness, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, input.unknown)
                 Either.Right(this.copy(inputs = this.inputs.updated(inputIndex, finalizedInput)))
@@ -423,6 +437,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     /**
      * Implements the PSBT finalizer role: finalizes a given non-segwit input.
      * This will clear all fields from the input except the utxo, scriptSig and unknown entries.
+     * It fails if the input states a sighash type and holds a signature with another one (BIP-174).
      *
      * @param outPoint input that should be finalized.
      * @param scriptSig signature script.
@@ -437,6 +452,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     /**
      * Implements the PSBT finalizer role: finalizes a given non-segwit input.
      * This will clear all fields from the input except the utxo, scriptSig and unknown entries.
+     * It fails if the input states a sighash type and holds a signature with another one (BIP-174).
      *
      * @param inputIndex index of the input that should be finalized.
      * @param scriptSig signature script.
@@ -448,6 +464,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
             is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is missing utxo details"))
             is Input.WitnessInput.PartiallySignedWitnessInput -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is a segwit input"))
             is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> {
+                if (!input.signaturesMatchSighashType) return Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, SIGHASH_MISMATCH))
                 val finalizedInput = Input.NonWitnessInput.FinalizedNonWitnessInput(input.inputTx, input.outputIndex, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, input.unknown)
                 Either.Right(this.copy(inputs = this.inputs.updated(inputIndex, finalizedInput)))
             }
@@ -511,6 +528,12 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
 
     @Suppress("ConstPropertyName")
     companion object {
+
+        /** Bits of `PSBT_GLOBAL_TX_MODIFIABLE` (BIP-370). */
+        private const val INPUTS_MODIFIABLE = 0x01
+        private const val OUTPUTS_MODIFIABLE = 0x02
+
+        private const val SIGHASH_MISMATCH = "cannot finalize: a signature does not match PSBT_IN_SIGHASH_TYPE"
 
         /** Only version 0 is supported for now. */
         const val Version: Long = 0

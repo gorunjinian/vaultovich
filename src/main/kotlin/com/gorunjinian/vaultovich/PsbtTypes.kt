@@ -318,6 +318,25 @@ sealed class Input {
     }
 }
 
+/**
+ * The sighash type of every signature this input holds: partial signatures, and taproot key-path and script-path ones. Null
+ * stands for a signature that has no valid type: an empty ECDSA one, or a taproot one that is neither 64 bytes (`SIGHASH_DEFAULT`)
+ * nor 65 bytes ending in another type (BIP-341). Signatures inside a final scriptSig or witness are not included.
+ */
+internal val Input.signatureSighashTypes: List<Int?>
+    get() {
+        val ecdsa = partialSigs.values.map { if (it.isEmpty()) null else it[it.size() - 1].toInt() and 0xff }
+        val scriptPath = unknown.filter { it.key[0] == Bip371Fields.PSBT_IN_TAP_SCRIPT_SIG }.map { it.value }
+        val schnorr = (listOfNotNull(taprootKeySignature) + scriptPath).map {
+            when (it.size()) {
+                64 -> SigHash.SIGHASH_DEFAULT
+                65 -> (it[64].toInt() and 0xff).takeIf { type -> type != SigHash.SIGHASH_DEFAULT }
+                else -> null
+            }
+        }
+        return ecdsa + schnorr
+    }
+
 /** A PSBT output. A valid PSBT must contain one such output per output of the [[Global.tx]]. */
 sealed class Output {
     // @formatter:off
@@ -409,9 +428,10 @@ sealed class UpdateFailure {
 
     /**
      * The PSBT pays a silent-payment recipient and breaks one of the BIP-375 signer rules: it must
-     * be version 2, every silent-payment output must already carry its derived script, no input may
-     * spend a segwit version above 1, and the sighash type must be SIGHASH_ALL (SIGHASH_DEFAULT on
-     * taproot). [reason] says which.
+     * be version 2, every silent-payment output must already carry its derived script, the inputs and
+     * outputs must no longer be modifiable, no input may spend a segwit version above 1, and the
+     * sighash type of every input and of every signature must be SIGHASH_ALL (or SIGHASH_DEFAULT on
+     * taproot). [index] is the input being signed; [reason] says which rule is broken, and where.
      */
     data class SilentPaymentRuleViolation(val index: Int, val reason: String) : UpdateFailure()
 
