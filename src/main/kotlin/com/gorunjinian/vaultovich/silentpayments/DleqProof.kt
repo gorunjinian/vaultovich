@@ -1,6 +1,7 @@
 package com.gorunjinian.vaultovich.silentpayments
 
 import com.gorunjinian.vaultovich.Crypto
+import com.gorunjinian.vaultovich.Crypto.CURVE_N
 import com.gorunjinian.vaultovich.PrivateKey
 import com.gorunjinian.vaultovich.PublicKey
 import java.math.BigInteger
@@ -25,9 +26,6 @@ object DleqProof {
     private const val TAG_AUX = "BIP0374/aux"
     private const val TAG_NONCE = "BIP0374/nonce"
     private const val TAG_CHALLENGE = "BIP0374/challenge"
-
-    /** The secp256k1 group order n. */
-    private val CURVE_N: BigInteger = BigInteger("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141", 16)
 
     /**
      * Generate a 64-byte proof (`bytes(32, e) ‖ bytes(32, s)`) that [a] is the discrete log of

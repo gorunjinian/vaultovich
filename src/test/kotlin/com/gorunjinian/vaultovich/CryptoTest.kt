@@ -258,6 +258,29 @@ class CryptoTest {
         assertEquals(compact, Crypto.der2compact(Crypto.compact2der(compact).toByteArray()))
     }
 
+    @Test
+    fun outOfRangeSignatureValuesDecodeToZero() {
+        val zero = ByteVector64(ByteArray(64))
+        val n = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+        val max = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140" // n - 1, the largest value in range
+        val one = "00".repeat(31) + "01"
+        fun der(r: String, s: String): ByteArray {
+            val body = listOf(r, s).map { if (it == one) "020101" else "022100$it" }.joinToString("")
+            return byteArrayOf(0x30, (body.length / 2).toByte()) + Hex.decode(body)
+        }
+        for ((r, s) in listOf(n to one, one to n, "ff".repeat(32) to one, one to "ff".repeat(32), n to n, n to max)) {
+            assertEquals(zero, Crypto.decodeSignatureLax(der(r, s)))
+            assertEquals(zero, Crypto.der2compact(der(r, s)))
+            assertEquals(zero to false, Crypto.normalize(der(r, s)))
+            assertTrue(Crypto.isLowDERSignature(der(r, s)))
+        }
+        assertEquals(ByteVector64(max + max), Crypto.decodeSignatureLax(der(max, max)))
+        assertEquals(ByteVector64(max + one) to true, Crypto.normalize(der(max, max)))
+        assertFalse(Crypto.isLowDERSignature(der(max, max)))
+        assertTrue(Crypto.isLowDERSignature(der(max, one)))
+        for (malformed in listOf("", "30", "3006020101020101ff", "300702010102020001")) assertFalse(malformed, Crypto.isLowDERSignature(Hex.decode(malformed)))
+    }
+
     private fun sha256Hash(b: ByteArray): ByteArray = Crypto.sha256(b)
 
     private inline fun assertThrows(block: () -> Unit) {

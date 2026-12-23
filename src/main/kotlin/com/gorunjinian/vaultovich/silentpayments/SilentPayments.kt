@@ -3,6 +3,7 @@ package com.gorunjinian.vaultovich.silentpayments
 import com.gorunjinian.vaultovich.ByteVector
 import com.gorunjinian.vaultovich.ByteVector32
 import com.gorunjinian.vaultovich.Crypto
+import com.gorunjinian.vaultovich.Crypto.CURVE_N
 import com.gorunjinian.vaultovich.LexicographicalOrdering
 import com.gorunjinian.vaultovich.OutPoint
 import com.gorunjinian.vaultovich.PrivateKey
@@ -31,9 +32,6 @@ object SilentPayments {
 
     /** Maximum number of recipients sharing one scan key (per BIP-352). */
     const val K_MAX: Int = 2323
-
-    /** The secp256k1 group order n. */
-    private val CURVE_N: BigInteger = BigInteger("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141", 16)
 
     /** Reason a sender-side derivation failed; carried by [SilentPaymentMathException]. */
     enum class FailureReason {

@@ -37,6 +37,35 @@ class ScriptInterpreterAlignmentTest {
         assertTrue(verify(listOf(OP_0), scriptPubKey, ScriptFlags.SCRIPT_VERIFY_P2SH or ScriptFlags.SCRIPT_VERIFY_STRICTENC).isFailure)
     }
 
+    /** A strictly DER-encoded signature with these r and s (32 bytes, hex), and `SIGHASH_ALL`. */
+    private fun signature(r: String, s: String): ByteArray {
+        fun integer(hex: String) = java.math.BigInteger(hex, 16).toByteArray().let { byteArrayOf(2, it.size.toByte()) + it }
+        val body = integer(r) + integer(s)
+        return byteArrayOf(0x30, body.size.toByte()) + body + SigHash.SIGHASH_ALL.toByte()
+    }
+
+    @Test
+    fun aSignatureWithAnOutOfRangeValueFailsWithoutFailingTheScript() {
+        // As in Core, whose lax parser turns r or s >= n into the all-zero signature: CHECKSIG returns false, and the
+        // zero s also passes LOW_S.
+        val n = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+        val highS = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140"
+        val checkSigNot = listOf(OP_PUSHDATA(priv.publicKey().value), OP_CHECKSIG, OP_NOT)
+        val checkMultiSigNot = listOf(OP_1, OP_PUSHDATA(priv.publicKey().value), OP_1, OP_CHECKMULTISIG, OP_NOT)
+        val strict = ScriptFlags.SCRIPT_VERIFY_P2SH or ScriptFlags.SCRIPT_VERIFY_DERSIG
+        for ((r, s) in listOf(n to "01", "01" to n, "ff".repeat(32) to "01", "01" to "ff".repeat(32), n to n, n to highS)) {
+            val sig = OP_PUSHDATA(signature(r, s))
+            for (flags in listOf(ScriptFlags.SCRIPT_VERIFY_P2SH, strict, strict or ScriptFlags.SCRIPT_VERIFY_LOW_S)) {
+                assertTrue("$r $s $flags", verify(listOf(sig), checkSigNot, flags).getOrThrow())
+                assertTrue("$r $s $flags", verify(listOf(OP_0, sig), checkMultiSigNot, flags).getOrThrow())
+            }
+            // NULLFAIL still refuses it: only an empty signature may fail there.
+            assertTrue(verify(listOf(sig), checkSigNot, strict or ScriptFlags.SCRIPT_VERIFY_NULLFAIL).isFailure)
+        }
+        // A high s that is in range is still refused under LOW_S.
+        assertTrue(verify(listOf(OP_PUSHDATA(signature("01", highS))), checkSigNot, strict or ScriptFlags.SCRIPT_VERIFY_LOW_S).isFailure)
+    }
+
     @Test
     fun signaturesCommitToTheScriptAfterTheLastExecutedCodeSeparator() {
         val tail = listOf(OP_PUSHDATA(priv.publicKey().value), OP_CHECKSIG)

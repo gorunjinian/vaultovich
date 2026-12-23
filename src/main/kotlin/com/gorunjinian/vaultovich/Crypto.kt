@@ -6,10 +6,14 @@ import com.gorunjinian.vaultovich.ScriptFlags.SCRIPT_VERIFY_STRICTENC
 import com.gorunjinian.vaultovich.crypto.Digest
 import com.gorunjinian.vaultovich.crypto.hmac
 import fr.acinq.secp256k1.Secp256k1
+import java.math.BigInteger
 import java.security.SecureRandom
 import kotlin.jvm.JvmStatic
 
 object Crypto {
+    /** The secp256k1 group order n. */
+    internal val CURVE_N: BigInteger = BigInteger("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141", 16)
+
     @JvmStatic
     fun sha1(input: ByteVector): ByteArray = Digest.sha1().hash(input.toByteArray())
 
@@ -266,12 +270,15 @@ object Crypto {
     }
 
     /**
+     * As in Bitcoin Core, a signature with r or s out of range counts as all zeros, see [decodeSignatureLax], and so has a
+     * low S. It is not valid, but that is for the verification to say.
+     *
      * @param sig signature (DER encoded, without a trailing sighash byte)
-     * @return true if the input is a "low S" signature
+     * @return true if the input is a "low S" signature, false if it isn't or if it is not strictly DER encoded
      */
     @JvmStatic
     fun isLowDERSignature(sig: ByteArray): Boolean =
-        !Secp256k1.signatureNormalize(Secp256k1.der2compact(sig)).second
+        isDERSignature(sig + SigHash.SIGHASH_ALL.toByte()) && !normalize(sig).second
 
     /**
      * @param sig signature (DER encoded + a trailing sighash byte)
@@ -323,7 +330,7 @@ object Crypto {
      * Decode a DER-encoded signature into a compact one, allowing some violations of DER-encoding rules. This is a port
      * of Bitcoin Core's ecdsa_signature_parse_der_lax(), as in upstream bitcoin-kmp. Lengths are bounded by the
      * signature itself, so the input can never trigger a large allocation; malformed input and r or s values that
-     * don't fit on 32 bytes yield an all-zero signature, which fails verification.
+     * are not below the curve order yield an all-zero signature, which fails verification.
      * @param derSignature DER-encoded signature, without the sighash byte
      * @return a compact 64 bytes signature
      */
@@ -393,6 +400,8 @@ object Crypto {
 
         derSignature.copyInto(output, 32 - rlen, rpos, rpos + rlen)
         derSignature.copyInto(output, 64 - slen, spos, spos + slen)
+        // The same goes for values that fit on 32 bytes but not below n, which secp256k1 refuses to parse
+        if (listOf(0, 32).any { BigInteger(1, output.copyOfRange(it, it + 32)) >= CURVE_N }) return ByteVector64(ByteArray(64))
         output.byteVector64()
     } catch (_: IllegalArgumentException) {
         ByteVector64(ByteArray(64))
