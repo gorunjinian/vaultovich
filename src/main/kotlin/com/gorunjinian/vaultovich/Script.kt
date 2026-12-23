@@ -269,12 +269,16 @@ object Script {
     fun isPayToScript(script: ByteArray): Boolean =
         script.size == 23 && script[0] == OP_HASH160.code.toByte() && script[1] == 0x14.toByte() && script[22] == OP_EQUAL.code.toByte()
 
+    /**
+     * Whether [script] is a witness program as defined by BIP-141: "a 1-byte push opcode (one of OP_0,OP_1,OP_2,...,OP_16)
+     * followed by a direct data push between 2 and 40 bytes".
+     */
     @JvmStatic
     fun isNativeWitnessScript(script: List<ScriptElt>): Boolean = when {
         script.size != 2 -> false
         !setOf(OP_0, OP_1, OP_2, OP_3, OP_4, OP_5, OP_6, OP_7, OP_8, OP_9, OP_10, OP_11, OP_12, OP_13, OP_14, OP_15, OP_16).contains(script[0]) -> false
         else -> when (val program = script[1]) {
-            is OP_PUSHDATA -> program.data.size() in 2..40
+            is OP_PUSHDATA -> program.data.size() in 2..40 && program.isPush(program.data.size())
             else -> false
         }
     }
@@ -290,10 +294,9 @@ object Script {
 
     @JvmStatic
     fun getWitnessVersion(script: List<ScriptElt>): Int? = when {
-        script.size != 2 -> null
-        script[0] == OP_0 && (script[1].isPush(20) || script[1].isPush(32)) -> 0
-        simpleValue(script[0]) in 1..16 && pushSize(script[1]) in 2..40 -> simpleValue(script[0]).toInt()
-        else -> null
+        !isNativeWitnessScript(script) -> null
+        script[0] == OP_0 -> if (script[1].isPush(20) || script[1].isPush(32)) 0 else null
+        else -> simpleValue(script[0]).toInt()
     }
 
     @JvmStatic
@@ -330,6 +333,9 @@ object Script {
         return ScriptWitness(listOf(ByteVector.empty) + sigs + listOf(ByteVector(redeemScript)))
     }
 
+    /** The elements of [script], or `null` when it can't be parsed (truncated push), in which case it matches no template. */
+    private fun parseOrNull(script: ByteArray): List<ScriptElt>? = runCatching { parse(script) }.getOrNull()
+
     @JvmStatic
     fun isPay2pkh(script: List<ScriptElt>): Boolean {
         return when {
@@ -339,7 +345,7 @@ object Script {
     }
 
     @JvmStatic
-    fun isPay2pkh(script: ByteArray): Boolean = isPay2pkh(parse(script))
+    fun isPay2pkh(script: ByteArray): Boolean = parseOrNull(script)?.let { isPay2pkh(it) } ?: false
 
     @JvmStatic
     fun isPay2sh(script: List<ScriptElt>): Boolean {
@@ -350,7 +356,7 @@ object Script {
     }
 
     @JvmStatic
-    fun isPay2sh(script: ByteArray): Boolean = isPay2sh(parse(script))
+    fun isPay2sh(script: ByteArray): Boolean = parseOrNull(script)?.let { isPay2sh(it) } ?: false
 
     @JvmStatic
     fun isPay2wpkh(script: List<ScriptElt>): Boolean {
@@ -361,7 +367,7 @@ object Script {
     }
 
     @JvmStatic
-    fun isPay2wpkh(script: ByteArray): Boolean = isPay2wpkh(parse(script))
+    fun isPay2wpkh(script: ByteArray): Boolean = parseOrNull(script)?.let { isPay2wpkh(it) } ?: false
 
     @JvmStatic
     fun isPay2wsh(script: List<ScriptElt>): Boolean {
@@ -372,7 +378,7 @@ object Script {
     }
 
     @JvmStatic
-    fun isPay2wsh(script: ByteArray): Boolean = isPay2wsh(parse(script))
+    fun isPay2wsh(script: ByteArray): Boolean = parseOrNull(script)?.let { isPay2wsh(it) } ?: false
 
     @JvmStatic
     fun isPay2tr(script: List<ScriptElt>): Boolean {
@@ -383,7 +389,7 @@ object Script {
     }
 
     @JvmStatic
-    fun isPay2tr(script: ByteArray): Boolean = isPay2tr(parse(script))
+    fun isPay2tr(script: ByteArray): Boolean = parseOrNull(script)?.let { isPay2tr(it) } ?: false
 
     @JvmStatic
     fun isPay2tr(script: ByteVector): Boolean = isPay2tr(script.toByteArray())
@@ -398,7 +404,7 @@ object Script {
         if (!isPay2tr(script)) null else XonlyPublicKey(ByteVector32((script[1] as OP_PUSHDATA).data))
 
     @JvmStatic
-    fun pay2trOutputKey(script: ByteArray): XonlyPublicKey? = pay2trOutputKey(parse(script))
+    fun pay2trOutputKey(script: ByteArray): XonlyPublicKey? = parseOrNull(script)?.let { pay2trOutputKey(it) }
 
     @JvmStatic
     fun pay2trOutputKey(script: ByteVector): XonlyPublicKey? = pay2trOutputKey(script.toByteArray())

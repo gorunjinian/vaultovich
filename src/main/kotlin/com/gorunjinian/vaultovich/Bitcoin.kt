@@ -152,6 +152,15 @@ object Bitcoin {
         )
     }
 
+    /**
+     * Compute the public key script that an address stands for. This is the inverse of [addressFromPublicKeyScript].
+     *
+     * All witness versions are accepted, as BIP-173 and BIP-350 require, including those that have no spending rules yet:
+     * until a soft fork defines them, such outputs can be spent by anyone. They are the witness programs that are not
+     * [Script.isPay2wpkh], [Script.isPay2wsh] or [Script.isPay2tr].
+     * @param chainHash chain hash (i.e. hash of the genesis block of the chain we're on)
+     * @param address base58 or bech32 address
+     */
     @JvmStatic
     fun addressToPublicKeyScript(chainHash: BlockHash, address: String): Either<BitcoinError, List<ScriptElt>> {
         return runCatching { Base58Check.decode(address) }.fold(
@@ -185,8 +194,8 @@ object Bitcoin {
                             return@fold Either.Left(BitcoinError.InvalidWitnessVersion(versionByte.toInt()))
                         }
 
+                        // decodeWitnessAddress has already checked the program length for this version.
                         when {
-                            decoded.third.size != 20 && decoded.third.size != 32 -> Either.Left(BitcoinError.InvalidBech32Address)
                             decoded.first == "bc" && chainHash == Block.LivenetGenesisBlock.hash -> Either.Right(listOf(witnessVersion, OP_PUSHDATA(decoded.third)))
                             decoded.first == "tb" && chainHash == Block.Testnet4GenesisBlock.hash -> Either.Right(listOf(witnessVersion, OP_PUSHDATA(decoded.third)))
                             decoded.first == "tb" && chainHash == Block.Testnet3GenesisBlock.hash -> Either.Right(listOf(witnessVersion, OP_PUSHDATA(decoded.third)))

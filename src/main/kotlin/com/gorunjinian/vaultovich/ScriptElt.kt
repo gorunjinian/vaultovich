@@ -8,6 +8,7 @@ import kotlin.jvm.JvmStatic
 sealed class ScriptElt {
     abstract val code: Int
 
+    /** Whether this element pushes exactly [size] bytes with the smallest push opcode, see the companion's [isPush]. */
     fun isPush(size: Int): Boolean = isPush(this, size)
 
     fun isPush(): Boolean = isPush(this)
@@ -21,10 +22,14 @@ sealed class ScriptElt {
             }
         }
 
+        /**
+         * Whether [op] pushes exactly [size] bytes with the smallest push opcode, which up to 75 bytes is a direct push.
+         * The opcode matters: `OP_0 OP_PUSHDATA1 <20 bytes>` is not a P2WPKH script but one that anyone can spend.
+         */
         @JvmStatic
         fun isPush(op: ScriptElt, size: Int): Boolean {
             return when {
-                op is OP_PUSHDATA && op.data.size() == size -> true
+                op is OP_PUSHDATA && op.data.size() == size && op.code == OP_PUSHDATA.codeFromDataLength(size) -> true
                 else -> false
             }
         }
