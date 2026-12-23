@@ -19,6 +19,7 @@ import com.gorunjinian.vaultovich.Satoshi
 import com.gorunjinian.vaultovich.Script
 import com.gorunjinian.vaultovich.ScriptElt
 import com.gorunjinian.vaultovich.ScriptTree
+import com.gorunjinian.vaultovich.ScriptWitness
 import com.gorunjinian.vaultovich.SigHash
 import com.gorunjinian.vaultovich.SignPolicy
 import com.gorunjinian.vaultovich.Transaction
@@ -380,6 +381,30 @@ class SilentPaymentSignerTest {
     }
 
     // ------------------------------------------------------------------ per-input BIP-375 fields
+
+    @Test
+    fun aFinalizedSpendDoesNotRevealTheTweakOrTheSpendKey() {
+        // BIP-376: "The Input Finalizer MUST remove the PSBT_IN_SP_TWEAK, PSBT_IN_SP_SPEND_BIP32_DERIVATION, and
+        // PSBT_IN_TAP_KEY_SIG fields". BIP-375 has no such rule for the ECDH share and proof, and BIP-174 keeps unknown fields.
+        val spendKey = key(14)
+        val prev = receivedOutput(spendKey)
+        val scanKey = key(16).publicKey()
+        val kept = listOf(
+            Bip374Fields.inputEcdhShareEntry(scanKey, key(17).publicKey()),
+            Bip374Fields.inputDleqProofEntry(scanKey, ByteArray(DleqProof.PROOF_LENGTH) { 1 }),
+            DataEntry(ByteVector("fc0101"), ByteVector("02")),
+        )
+        val entries = listOf(spendKeyEntry(spendKey.publicKey()), spendKeyEntry(spendKey.publicKey()).copy(key = ByteVector("1f")), tweakEntry()) + kept
+        for (withPrev in listOf(true, false)) {
+            val signed = (spendPsbt(prev, witnessInput(prev, null, entries, withPrev)).signSilentPaymentInput(spendKey, 0) as Either.Right).value
+            assertEquals(entries, signed.psbt.inputs[0].unknown)
+            val finalized = (signed.psbt.finalizeWitnessInput(0, ScriptWitness(listOf(signed.sig))) as Either.Right).value
+            val read = (Psbt.read(Psbt.write(finalized)) as Either.Right).value
+            assertEquals(kept, read.inputs[0].unknown)
+            assertNull(read.inputs[0].taprootKeySignature)
+            assertTrue(read.extract() is Either.Right)
+        }
+    }
 
     @Test
     fun perInputShareAndProofEntriesRoundTrip() {

@@ -132,6 +132,13 @@ object Bip374Fields {
         else -> false
     }
 
+    /**
+     * True if [entry] is one of the BIP-376 input fields (`0x1f`, `0x20`), which only the signer needs and which tie the
+     * spent output to the wallet's spend key. Goes by the type alone, so that a malformed entry counts too.
+     */
+    internal fun isInputSpendingEntry(entry: DataEntry): Boolean =
+        entry.key[0] == PSBT_IN_SP_TWEAK || entry.key[0] == PSBT_IN_SP_SPEND_BIP32_DERIVATION
+
     /** True if [entry] is a silent-payment per-output field (`0x09`, `0x0a`). */
     fun isOutputSilentPaymentEntry(entry: DataEntry): Boolean =
         entry.key.size() == 1 && (entry.key[0] == PSBT_OUT_SP_V0_INFO || entry.key[0] == PSBT_OUT_SP_V0_LABEL)

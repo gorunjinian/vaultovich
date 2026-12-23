@@ -2,6 +2,7 @@ package com.gorunjinian.vaultovich
 
 import com.gorunjinian.vaultovich.io.ByteArrayInput
 import com.gorunjinian.vaultovich.io.ByteArrayOutput
+import com.gorunjinian.vaultovich.silentpayments.Bip374Fields
 import com.gorunjinian.vaultovich.silentpayments.SilentPaymentSpending
 import com.gorunjinian.vaultovich.silentpayments.declaresOtherSilentPaymentSpendKey
 import com.gorunjinian.vaultovich.silentpayments.hasSilentPaymentOutputs
@@ -419,6 +420,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     /**
      * Implements the PSBT finalizer role: finalizes a given segwit input.
      * This will clear all fields from the input except the utxo, scriptSig, scriptWitness and unknown entries.
+     * It also removes `PSBT_IN_SP_TWEAK` and `PSBT_IN_SP_SPEND_BIP32_DERIVATION`, which tie the output to the spend key (BIP-376).
      * It fails if the input states a sighash type and holds a signature with another one (BIP-174).
      *
      * @param outPoint input that should be finalized.
@@ -434,6 +436,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     /**
      * Implements the PSBT finalizer role: finalizes a given segwit input.
      * This will clear all fields from the input except the utxo, scriptSig, scriptWitness and unknown entries.
+     * It also removes `PSBT_IN_SP_TWEAK` and `PSBT_IN_SP_SPEND_BIP32_DERIVATION`, which tie the output to the spend key (BIP-376).
      * It fails if the input states a sighash type and holds a signature with another one (BIP-174).
      *
      * @param inputIndex index of the input that should be finalized.
@@ -448,7 +451,8 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
             is Input.WitnessInput.PartiallySignedWitnessInput -> {
                 if (!input.signaturesMatchSighashType) return Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, SIGHASH_MISMATCH))
                 val scriptSig = input.redeemScript?.let { script -> listOf(OP_PUSHDATA(Script.write(script))) } // p2sh-embedded segwit
-                val finalizedInput = Input.WitnessInput.FinalizedWitnessInput(input.txOut, input.nonWitnessUtxo, scriptWitness, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, input.unknown)
+                val unknown = input.unknown.filterNot(Bip374Fields::isInputSpendingEntry)
+                val finalizedInput = Input.WitnessInput.FinalizedWitnessInput(input.txOut, input.nonWitnessUtxo, scriptWitness, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, unknown)
                 Either.Right(this.copy(inputs = this.inputs.updated(inputIndex, finalizedInput)))
             }
             else -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, ("cannot finalize: input has already been finalized")))
