@@ -233,4 +233,139 @@ class PsbtSignerOnlyAddsTest {
         val joined = decode(Psbt.write(Psbt.join(omitting, stating).value()).toByteArray())
         assertEquals(listOf(false, true), joined.subList(1, 3).map { it.has(0x10) })
     }
+
+    // ------------------------------------------------------------------ fields of an input or output in any combination
+
+    private val redeem = Script.pay2wpkh(signer.publicKey())
+    private val nested = Script.pay2sh(redeem)
+    private val fingerprintAndPath = int32(0) + int32(1)
+
+    /** A valid entry for each field an input can have, in the order the writer emits them. */
+    private fun inputFields(prev: Transaction) = listOf(
+        entry(0x00, Transaction.write(prev)),
+        entry(0x01, TxOut.write(prev.txOut[0])),
+        DataEntry(ByteVector("02") + signer.publicKey().value, ByteVector(ByteArray(71) { 1 })), // PSBT_IN_PARTIAL_SIG
+        entry(0x03, int32(1)), // PSBT_IN_SIGHASH_TYPE
+        entry(0x04, Script.write(redeem)), // PSBT_IN_REDEEM_SCRIPT
+        entry(0x05, Script.write(Script.pay2pkh(signer.publicKey()))), // PSBT_IN_WITNESS_SCRIPT
+        DataEntry(ByteVector("06") + signer.publicKey().value, ByteVector(fingerprintAndPath)), // PSBT_IN_BIP32_DERIVATION
+        entry(0x07, Script.write(listOf(OP_PUSHDATA(Script.write(redeem))))), // PSBT_IN_FINAL_SCRIPTSIG
+        entry(0x08, ScriptWitness.write(ScriptWitness(listOf(ByteVector("01"))))), // PSBT_IN_FINAL_SCRIPTWITNESS
+        entry(0x13, ByteArray(64) { 2 }), // PSBT_IN_TAP_KEY_SIG
+        DataEntry(ByteVector("16") + signer.xOnlyPublicKey().value, ByteVector(byteArrayOf(0) + fingerprintAndPath)), // PSBT_IN_TAP_BIP32_DERIVATION
+        entry(0x17, signer.xOnlyPublicKey().value.toByteArray()), // PSBT_IN_TAP_INTERNAL_KEY
+    )
+
+    private fun payingTo(script: List<ScriptElt>, salt: Int = 1) = prevTx(salt).copy(txOut = listOf(TxOut(Satoshi(100_000), ByteVector(Script.write(script)))))
+
+    /** A PSBT whose inputs spend output 0 of each transaction and hold exactly the given fields. */
+    private fun psbtWith(version: Int, inputs: List<Pair<Transaction, List<DataEntry>>>, outputFields: List<DataEntry> = emptyList()): ByteArray {
+        if (version == 0) {
+            val tx = Transaction(2, inputs.map { TxIn(OutPoint(it.first, 0), ByteVector.empty, TxIn.SEQUENCE_FINAL) }, listOf(destination), 0)
+            return encode(listOf(listOf(entry(0x00, Transaction.write(tx)))) + inputs.map { it.second } + listOf(outputFields))
+        }
+        val global = listOf(entry(0x02, int32(2)), entry(0x04, byteArrayOf(inputs.size.toByte())), entry(0x05, byteArrayOf(1)), entry(0xfb, int32(2)))
+        val inputMaps = inputs.map { (prev, fields) -> fields + entry(0x0e, OutPoint(prev, 0).hash.value.toByteArray()) + entry(0x0f, int32(0)) }
+        val amountAndScript = listOf(entry(0x03, Pack.writeInt64LE(destination.amount.sat)), entry(0x04, destination.publicKeyScript.toByteArray()))
+        return encode(listOf(global) + inputMaps + listOf((outputFields + amountAndScript).sortedBy { it.key[0] }))
+    }
+
+    private fun <T> subsets(all: List<T>): Sequence<List<T>> = (0 until (1 shl all.size)).asSequence().map { bits -> all.filterIndexed { i, _ -> bits shr i and 1 == 1 } }
+
+    private fun List<DataEntry>.keyTypes() = joinToString(" ") { "%02x".format(it.key[0]) }
+
+    private fun List<DataEntry>.only(vararg types: Int) = filter { (it.key[0].toInt() and 0xff) in types }
+
+    @Test
+    fun everyCombinationOfInputFieldsIsKept() {
+        for (script in listOf(redeem, nested, Script.pay2pkh(signer.publicKey()))) for (version in listOf(0, 2)) {
+            val prev = payingTo(script)
+            for (fields in subsets(inputFields(prev))) {
+                val original = psbtWith(version, listOf(prev to fields))
+                val written = Psbt.write(read(original)).toByteArray()
+                if (!original.contentEquals(written)) assertEquals("v$version $script", fields.keyTypes(), decode(written)[1].keyTypes())
+                assertArrayEquals(original, written)
+            }
+        }
+    }
+
+    @Test
+    fun everyCombinationOfOutputFieldsIsKept() {
+        val all = listOf(
+            entry(0x00, Script.write(redeem)), // PSBT_OUT_REDEEM_SCRIPT
+            entry(0x01, Script.write(Script.pay2pkh(signer.publicKey()))), // PSBT_OUT_WITNESS_SCRIPT
+            DataEntry(ByteVector("02") + signer.publicKey().value, ByteVector(fingerprintAndPath)), // PSBT_OUT_BIP32_DERIVATION
+            entry(0x05, signer.xOnlyPublicKey().value.toByteArray()), // PSBT_OUT_TAP_INTERNAL_KEY
+            DataEntry(ByteVector("07") + signer.xOnlyPublicKey().value, ByteVector(byteArrayOf(0) + fingerprintAndPath)), // PSBT_OUT_TAP_BIP32_DERIVATION
+        )
+        val prev = prevTx(1)
+        for (version in listOf(0, 2)) for (fields in subsets(all)) {
+            val original = psbtWith(version, listOf(prev to emptyList()), fields)
+            assertArrayEquals("v$version ${fields.keyTypes()}", original, Psbt.write(read(original)).toByteArray())
+        }
+    }
+
+    @Test
+    fun anAnchorInputLosesNothing() {
+        // The reader finalizes these by itself, so entries may be added.
+        val prev = payingTo(Script.pay2anchor)
+        for (fields in subsets(inputFields(prev))) {
+            val written = decode(Psbt.write(read(psbtWith(0, listOf(prev to fields)))).toByteArray())[1]
+            assertTrue("${fields.keyTypes()} became ${written.keyTypes()}", written.containsAll(fields))
+        }
+    }
+
+    @Test
+    fun signingLeavesTheOtherInputsAlone() {
+        val prev = prevTx(1)
+        val other = payingTo(nested, 2)
+        val all = inputFields(other)
+        val shapes = listOf(
+            all.only(0x02, 0x04, 0x05), // no UTXO yet, but already signed by someone
+            all.only(0x00, 0x05, 0x13, 0x17), // segwit fields next to the previous transaction only
+            all.only(0x00, 0x01, 0x03, 0x06, 0x08), // finalized, with leftovers
+            all.only(0x00, 0x07, 0x08), // finalized, without PSBT_IN_WITNESS_UTXO
+        )
+        for (version in listOf(0, 2)) for (shape in shapes) {
+            val original = psbtWith(version, listOf(prev to inputFields(prev).only(0x00, 0x01), other to shape))
+            assertOnlySignaturesAdded(original, Psbt.write(read(original).sign(signer, 0).value().psbt).toByteArray())
+        }
+    }
+
+    @Test
+    fun aFinalizedInputIsFinalizedWhateverElseItHolds() {
+        for (script in listOf(redeem, nested)) {
+            val prev = payingTo(script)
+            val signature = read(psbtWith(0, listOf(prev to inputFields(prev).only(0x00, 0x01, 0x04)))).sign(signer, 0).value().sig
+            val final = listOfNotNull(
+                if (script == nested) entry(0x07, Script.write(listOf(OP_PUSHDATA(Script.write(redeem))))) else null,
+                entry(0x08, ScriptWitness.write(ScriptWitness(listOf(signature, signer.publicKey().value)))),
+            )
+            val leftovers = inputFields(prev).only(0x02, 0x03, 0x04, 0x06)
+            for (utxo in listOf(listOf(0x00), listOf(0x01), listOf(0x00, 0x01))) for (extra in listOf(emptyList(), leftovers)) {
+                val psbt = read(psbtWith(0, listOf(prev to inputFields(prev).only(*utxo.toIntArray()) + extra + final)))
+                val refusal = (psbt.sign(signer, 0) as Either.Left).value as UpdateFailure.CannotSignInput
+                assertTrue(refusal.reason, refusal.reason.contains("already been finalized"))
+                assertEquals(signature, psbt.extract().value().txIn[0].witness.stack[0])
+            }
+        }
+    }
+
+    @Test
+    fun combineKeepsWhatEitherSideHolds() {
+        val prev = prevTx(1)
+        val all = inputFields(prev)
+        fun combined(a: List<DataEntry>, b: List<DataEntry>): List<List<DataEntry>> {
+            val (first, second) = listOf(a, b).map { read(psbtWith(0, listOf(prev to it))) }
+            return listOf(Psbt.combine(first, second), Psbt.combine(second, first)).map { result ->
+                val bytes = Psbt.write(result.value()).toByteArray()
+                read(bytes) // a repeated key would be refused here
+                decode(bytes)[1]
+            }
+        }
+        // A signature on an input without a UTXO, and the same input with one; then a finalized input and a signed one.
+        for ((a, b) in listOf(all.only(0x02, 0x04) to all.only(0x00, 0x01, 0x02, 0x03), all.only(0x00, 0x01, 0x08) to all.only(0x00, 0x01, 0x02, 0x03, 0x06))) {
+            for (result in combined(a, b)) assertEquals((a + b).toSet(), result.toSet())
+        }
+    }
 }
