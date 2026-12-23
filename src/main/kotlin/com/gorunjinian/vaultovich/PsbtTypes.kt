@@ -385,6 +385,13 @@ sealed class UpdateFailure {
     data class SilentPaymentRuleViolation(val index: Int, val reason: String) : UpdateFailure()
 
     /**
+     * The input carries `PSBT_IN_SP_TWEAK`: it spends a received silent payment, and BIP-376 adds that tweak to the
+     * wallet's spend key. [Psbt.sign] can't tell whether the key it was given is one, so it refuses. Pass the spend key
+     * to [Psbt.signSilentPaymentInput] instead.
+     */
+    data class SilentPaymentSpendKeyRequired(val index: Int) : UpdateFailure()
+
+    /**
      * A taproot output commits to a script tree, so the BIP-86 (no-script) key-path signature we
      * produce cannot satisfy it. [merkleRoot] is non-null when the PSBT declared
      * `PSBT_IN_TAP_MERKLE_ROOT` and it verifiably matches the output being spent.

@@ -3,7 +3,9 @@ package com.gorunjinian.vaultovich
 import com.gorunjinian.vaultovich.io.ByteArrayInput
 import com.gorunjinian.vaultovich.io.ByteArrayOutput
 import com.gorunjinian.vaultovich.silentpayments.SilentPaymentSpending
+import com.gorunjinian.vaultovich.silentpayments.declaresOtherSilentPaymentSpendKey
 import com.gorunjinian.vaultovich.silentpayments.hasSilentPaymentOutputs
+import com.gorunjinian.vaultovich.silentpayments.hasSilentPaymentTweak
 import com.gorunjinian.vaultovich.silentpayments.isSilentPaymentOutput
 import com.gorunjinian.vaultovich.silentpayments.silentPaymentTweak
 import com.gorunjinian.vaultovich.utils.Either
@@ -56,6 +58,8 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
      * The caller needs to carefully verify that it wants to spend that input, and that the unsigned transaction matches
      * what it expects.
      *
+     * An input that carries `PSBT_IN_SP_TWEAK` is refused, see [signSilentPaymentInput].
+     *
      * @param priv private key used to sign the input.
      * @param inputIndex index of the input that should be signed.
      * @param policy what the signer is willing to sign; defaults to the strict [SignPolicy.Default].
@@ -64,18 +68,58 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
     fun sign(priv: PrivateKey, inputIndex: Int, policy: SignPolicy = SignPolicy.Default): Either<UpdateFailure, SignPsbtResult> {
         if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
         val input = inputs[inputIndex]
-        return sign(priv, inputIndex, input, global, policy).map { SignPsbtResult(this.copy(inputs = inputs.updated(inputIndex, it.first)), it.second) }
+        return sign(priv, inputIndex, input, global, policy, isSpendKey = false).map { SignPsbtResult(this.copy(inputs = inputs.updated(inputIndex, it.first)), it.second) }
     }
 
-    private fun sign(priv: PrivateKey, inputIndex: Int, input: Input, global: Global, policy: SignPolicy): Either<UpdateFailure, Pair<Input, ByteVector>> {
+    /**
+     * Sign an input that spends a received silent payment, see [signSilentPaymentInput].
+     *
+     * @param spendKey the wallet's silent payment spend private key (`b_spend`).
+     * @param outPoint input that should be signed.
+     * @param policy what the signer is willing to sign; defaults to the strict [SignPolicy.Default].
+     */
+    fun signSilentPaymentInput(spendKey: PrivateKey, outPoint: OutPoint, policy: SignPolicy = SignPolicy.Default): Either<UpdateFailure, SignPsbtResult> {
+        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outPoint }
+        if (inputIndex < 0) return Either.Left(UpdateFailure.InvalidInput("psbt transaction does not spend the provided outpoint"))
+        return signSilentPaymentInput(spendKey, inputIndex, policy)
+    }
+
+    /**
+     * Implements the BIP-376 signer role: sign an input that spends a received silent payment, with
+     * `d = b_spend + PSBT_IN_SP_TWEAK`.
+     *
+     * The caller vouches that [spendKey] is its silent payment spend key, taken from its own wallet and not picked
+     * because the PSBT names it. The tweak is the PSBT creator's choice, and so is the output being spent: whoever knows
+     * the public key `K` can pay to `K + tweak·G`. The check that `d` reproduces the output key therefore catches a wrong
+     * tweak, but not a key that was never a spend key.
+     *
+     * If the input carries `PSBT_IN_SP_SPEND_BIP32_DERIVATION`, it must name [spendKey].
+     *
+     * @param spendKey the wallet's silent payment spend private key (`b_spend`).
+     * @param inputIndex index of the input that should be signed.
+     * @param policy what the signer is willing to sign; defaults to the strict [SignPolicy.Default].
+     * @return the psbt with a taproot key path signature added (other inputs will not be modified).
+     */
+    fun signSilentPaymentInput(spendKey: PrivateKey, inputIndex: Int, policy: SignPolicy = SignPolicy.Default): Either<UpdateFailure, SignPsbtResult> {
+        if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
+        val input = inputs[inputIndex]
+        return sign(spendKey, inputIndex, input, global, policy, isSpendKey = true).map { SignPsbtResult(this.copy(inputs = inputs.updated(inputIndex, it.first)), it.second) }
+    }
+
+    /** @param isSpendKey whether the caller vouched that [priv] is a silent payment spend key, which `PSBT_IN_SP_TWEAK` applies to. */
+    private fun sign(priv: PrivateKey, inputIndex: Int, input: Input, global: Global, policy: SignPolicy, isSpendKey: Boolean): Either<UpdateFailure, Pair<Input, ByteVector>> {
         val txIn = global.tx.txIn[inputIndex]
         checkSilentPaymentRules(inputIndex, input)?.let { return Either.Left(it) }
         return when (input) {
             is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotSignInput(inputIndex, "cannot sign: input hasn't been updated with utxo data"))
             is Input.WitnessInput.PartiallySignedWitnessInput -> {
                 val nonWitnessUtxo = input.nonWitnessUtxo
-                val isTaproot = runCatching { Script.isPay2tr(input.txOut.publicKeyScript) }.getOrDefault(false)
+                val isTaproot = Script.isPay2tr(input.txOut.publicKeyScript)
                 when {
+                    !isSpendKey && input.hasSilentPaymentTweak ->
+                        Either.Left(UpdateFailure.SilentPaymentSpendKeyRequired(inputIndex))
+                    isSpendKey && !isTaproot ->
+                        Either.Left(UpdateFailure.CannotSignInput(inputIndex, "not a silent payment: the output is not P2TR"))
                     nonWitnessUtxo != null && nonWitnessUtxo.txid != txIn.outPoint.txid ->
                         Either.Left(UpdateFailure.InvalidNonWitnessUtxo("non-witness utxo does not match unsigned tx input"))
                     nonWitnessUtxo != null && nonWitnessUtxo.txOut.size <= txIn.outPoint.index ->
@@ -91,11 +135,15 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
                         Either.Left(UpdateFailure.MissingNonWitnessUtxo(inputIndex))
                     !Script.isNativeWitnessScript(input.txOut.publicKeyScript) && !Script.isPayToScript(input.txOut.publicKeyScript.toByteArray()) ->
                         Either.Left(UpdateFailure.InvalidWitnessUtxo("witness utxo must use native segwit or P2SH embedded segwit"))
-                    else -> signWitness(priv, inputIndex, input, global, policy)
+                    else -> signWitness(priv, inputIndex, input, global, policy, isSpendKey)
                 }
             }
             is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> {
-                if (input.inputTx.txid != txIn.outPoint.txid) {
+                if (isSpendKey) {
+                    Either.Left(UpdateFailure.CannotSignInput(inputIndex, "a silent payment input must have PSBT_IN_WITNESS_UTXO"))
+                } else if (input.hasSilentPaymentTweak) {
+                    Either.Left(UpdateFailure.SilentPaymentSpendKeyRequired(inputIndex))
+                } else if (input.inputTx.txid != txIn.outPoint.txid) {
                     Either.Left(UpdateFailure.InvalidNonWitnessUtxo("non-witness utxo does not match unsigned tx input"))
                 } else if (input.inputTx.txOut.size <= txIn.outPoint.index) {
                     Either.Left(UpdateFailure.InvalidNonWitnessUtxo("non-witness utxo index out of bounds"))
@@ -183,7 +231,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
         return script.any { it is OP_PUSHDATA && (it.data == pub.value || it.data == hash) }
     }
 
-    private fun signWitness(priv: PrivateKey, inputIndex: Int, input: Input.WitnessInput.PartiallySignedWitnessInput, global: Global, policy: SignPolicy): Either<UpdateFailure, Pair<Input.WitnessInput.PartiallySignedWitnessInput, ByteVector>> {
+    private fun signWitness(priv: PrivateKey, inputIndex: Int, input: Input.WitnessInput.PartiallySignedWitnessInput, global: Global, policy: SignPolicy, isSpendKey: Boolean): Either<UpdateFailure, Pair<Input.WitnessInput.PartiallySignedWitnessInput, ByteVector>> {
         val pubkeyScript = runCatching {
             Script.parse(input.txOut.publicKeyScript)
         }.getOrElse {
@@ -225,19 +273,24 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
                 val actualOutputKey = Script.pay2trOutputKey(pubkeyScript)
                 // Two ways to hold a taproot key:
                 //  - BIP-86 key path: `priv` is the internal key and the no-script TapTweak is applied.
-                //  - a received silent payment (BIP-352 / BIP-375): the watching wallet supplies
+                //  - a received silent payment (BIP-352 / BIP-376): the watching wallet supplies
                 //    `PSBT_IN_SP_TWEAK`, we sign with `d = b_spend + tweak`, and `d`'s x-only key *is*
-                //    the output key (silent-payment outputs carry no TapTweak).
+                //    the output key (silent-payment outputs carry no TapTweak). Only when the caller
+                //    vouched for `priv` as its spend key, see [signSilentPaymentInput].
                 // Either way the key we would sign with must reproduce the output key committed to by
                 // the scriptPubKey, rather than trusting any declared PSBT field. Checking the script is
                 // strictly stronger: it also rejects outputs that commit to a script tree (where the
                 // correct tweak is the merkle-root one), which would otherwise yield a silently invalid
                 // signature.
-                val spTweak = runCatching { input.silentPaymentTweak }
-                    .getOrElse { return Either.Left(UpdateFailure.CannotSignInput(inputIndex, "malformed silent payment tweak")) }
                 val signingKey: PrivateKey
                 val tweak: Crypto.TaprootTweak?
-                if (spTweak != null) {
+                if (isSpendKey) {
+                    val spTweak = runCatching { input.silentPaymentTweak }
+                        .getOrElse { return Either.Left(UpdateFailure.CannotSignInput(inputIndex, "malformed silent payment tweak")) }
+                        ?: return Either.Left(UpdateFailure.CannotSignInput(inputIndex, "not a silent payment: the input has no PSBT_IN_SP_TWEAK"))
+                    if (input.declaresOtherSilentPaymentSpendKey(priv.publicKey())) {
+                        return Either.Left(UpdateFailure.CannotSignInput(inputIndex, "PSBT_IN_SP_SPEND_BIP32_DERIVATION names another spend key"))
+                    }
                     signingKey = runCatching { SilentPaymentSpending.deriveSpendingPrivateKey(priv, spTweak) }
                         .getOrElse { return Either.Left(UpdateFailure.CannotSignInput(inputIndex, "invalid silent payment tweak")) }
                     tweak = null

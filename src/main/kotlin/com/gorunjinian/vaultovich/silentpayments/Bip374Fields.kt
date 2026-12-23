@@ -12,12 +12,12 @@ import com.gorunjinian.vaultovich.byteVector32
 import com.gorunjinian.vaultovich.crypto.Pack
 
 /**
- * BIP-374/BIP-375 PSBT field plumbing for silent payments.
+ * BIP-374/BIP-375/BIP-376 PSBT field plumbing for silent payments.
  *
- * Field codes are the ones registered in the BIP-174 type registry (BIP-375 defines 0x07/0x08,
- * 0x1d/0x1e and the output fields 0x09/0x0a; 0x1f/0x20 are registered for receive-spending). Wire
- * formats match drongo so we are interoperable with Sparrow. BIP-375: every one of these fields
- * "requires exclusion" in PSBT v0 and is only allowed in v2.
+ * Field codes are the ones registered in the BIP-174 type registry: BIP-375 defines 0x07/0x08,
+ * 0x1d/0x1e and the output fields 0x09/0x0a for sending, BIP-376 defines the input fields 0x1f/0x20
+ * for spending what was received. Wire formats match drongo so we are interoperable with Sparrow.
+ * Both BIPs: every one of these fields "requires exclusion" in PSBT v0 and is only allowed in v2.
  *
  * The per-output and per-input fields are authored by the watching wallet (Sparrow or
  * equivalent); we consume them, derive/sign, and round-trip them untouched. The **global** ECDH
@@ -57,14 +57,15 @@ object Bip374Fields {
     /** `PSBT_OUT_SP_V0_LABEL`: 4 bytes — little-endian uint32 label index `m`. */
     const val PSBT_OUT_SP_V0_LABEL: Byte = 0x0a
 
-    // ---- Per-input fields (consumed by Story B: spending a received SP output) ----
+    // ---- Per-input fields (BIP-376, consumed by Story B: spending a received SP output) ----
 
     /** `PSBT_IN_SP_TWEAK`: 32 bytes — scalar `t_k` (or `t_k + label_tweak` mod n for labelled receives). */
     const val PSBT_IN_SP_TWEAK: Byte = 0x20
 
     /**
-     * `PSBT_IN_SP_SPEND_BIP32_DERIVATION`: keyed by spend pubkey, value = BIP-32 derivation.
-     * Deferred (receive-spending). Preserved as an unknown entry; no typed accessor yet.
+     * `PSBT_IN_SP_SPEND_BIP32_DERIVATION`: keyed by the 33-byte spend pubkey, value = BIP-32 derivation, which may
+     * be a zero fingerprint with no path to keep it private. Preserved as an unknown entry; the signer compares its
+     * key only, and there is no typed accessor for the derivation yet.
      */
     const val PSBT_IN_SP_SPEND_BIP32_DERIVATION: Byte = 0x1f
 
@@ -144,7 +145,7 @@ val Output.isSilentPaymentOutput: Boolean
 val Psbt.hasSilentPaymentOutputs: Boolean
     get() = outputs.any { it.isSilentPaymentOutput }
 
-/** True if any silent-payment field is present anywhere; such a PSBT must be version 2 (BIP-375). */
+/** True if any silent-payment field is present anywhere; such a PSBT must be version 2 (BIP-375, BIP-376). */
 val Psbt.hasSilentPaymentFields: Boolean
     get() = global.unknown.any(Bip374Fields::isGlobalSilentPaymentEntry) ||
         inputs.any { i -> i.unknown.any(Bip374Fields::isInputSilentPaymentEntry) } ||
@@ -186,6 +187,16 @@ val Output.silentPaymentInfo: SilentPaymentAddress?
 val Output.silentPaymentLabel: Long?
     get() = unknown.firstOrNull { it.key.size() == 1 && it.key[0] == Bip374Fields.PSBT_OUT_SP_V0_LABEL }
         ?.let { Bip374Fields.parseSilentPaymentLabel(it.value) }
+
+/** True if this input carries `PSBT_IN_SP_TWEAK` (without parsing it), i.e. it spends a received silent payment (BIP-376). */
+val Input.hasSilentPaymentTweak: Boolean
+    get() = unknown.any { it.key.size() == 1 && it.key[0] == Bip374Fields.PSBT_IN_SP_TWEAK }
+
+/** True if this input's `PSBT_IN_SP_SPEND_BIP32_DERIVATION` entries, if there are any, don't include [spendKey]. */
+internal fun Input.declaresOtherSilentPaymentSpendKey(spendKey: PublicKey): Boolean {
+    val declared = unknown.filter { it.key.size() == 34 && it.key[0] == Bip374Fields.PSBT_IN_SP_SPEND_BIP32_DERIVATION }
+    return declared.isNotEmpty() && declared.none { it.key.drop(1) == spendKey.value }
+}
 
 /**
  * The per-input silent-payment tweak (`PSBT_IN_SP_TWEAK`, the scalar `t_k` or `t_k + label_tweak`),

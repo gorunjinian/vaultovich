@@ -244,30 +244,128 @@ class SilentPaymentSignerTest {
 
     // ------------------------------------------------------------------ spending a received payment
 
+    private val tweak = ByteVector32(Crypto.sha256("t_k".encodeToByteArray()))
+    private fun tweakEntry(value: ByteArray = tweak.toByteArray()) = DataEntry(ByteVector("20"), ByteVector(value))
+    /** `PSBT_IN_SP_SPEND_BIP32_DERIVATION` with the private form BIP-376 allows: a zero fingerprint and no path. */
+    private fun spendKeyEntry(spendKey: PublicKey) = DataEntry(ByteVector(byteArrayOf(0x1f) + spendKey.value.toByteArray()), ByteVector(ByteArray(4)))
+
+    /** A PSBT whose only input is [input], spending output 0 of [prev]. */
+    private fun spendPsbt(prev: Transaction, input: Input): Psbt {
+        val tx = Transaction(2, listOf(TxIn(OutPoint(prev, 0), ByteVector.empty, TxIn.SEQUENCE_FINAL)), listOf(TxOut(Satoshi(90_000), spk(Script.pay2wpkh(key(1).publicKey())))), 0)
+        return Psbt(Global(2, tx, emptyList(), emptyList()), listOf(input), listOf(Output.UnspecifiedOutput(emptyMap(), null, emptyMap(), emptyList())))
+    }
+
+    /** The output `B_spend + tweak·G` of a received silent payment: a raw output key, with no TapTweak. */
+    private fun receivedOutput(spendKey: PrivateKey) =
+        prevTx(Script.pay2tr(SilentPaymentSpending.deriveSpendingPrivateKey(spendKey, tweak).xOnlyPublicKey()), 4)
+
+    private fun assertCannotSign(result: Either<UpdateFailure, *>, fragment: String) {
+        val f = (result as? Either.Left)?.value
+        assertTrue("expected CannotSignInput containing '$fragment', got $result", f is UpdateFailure.CannotSignInput && f.reason.contains(fragment))
+    }
+
+    private fun assertSpends(psbt: Psbt, prev: Transaction, spendKey: PrivateKey) {
+        val outputKey = Script.pay2trOutputKey(prev.txOut[0].publicKeyScript)!!
+        val digest = psbt.global.tx.hashForSigningTaprootKeyPath(0, listOf(prev.txOut[0]), SigHash.SIGHASH_DEFAULT)
+        for (result in listOf(psbt.signSilentPaymentInput(spendKey, 0), psbt.signSilentPaymentInput(spendKey, OutPoint(prev, 0)))) {
+            assertTrue("expected Right, got $result", result is Either.Right)
+            val signed = (result as Either.Right).value
+            assertEquals(64, signed.sig.size())
+            assertEquals(signed.sig, signed.psbt.inputs[0].taprootKeySignature)
+            assertTrue(Crypto.verifySignatureSchnorr(digest, signed.sig, outputKey))
+        }
+    }
+
     @Test
     fun spendsAReceivedSilentPaymentWithTheTweak() {
-        val bSpend = key(14)
-        val tweak = ByteVector32(Crypto.sha256("t_k".encodeToByteArray()))
-        val d = SilentPaymentSpending.deriveSpendingPrivateKey(bSpend, tweak)
-        val outputKey = d.xOnlyPublicKey()
-        val prev = prevTx(Script.pay2tr(outputKey), 4) // raw output key: silent-payment outputs carry no TapTweak
-        val tweakEntry = DataEntry(ByteVector("20"), ByteVector(tweak.toByteArray()))
-        val tx = Transaction(2, listOf(TxIn(OutPoint(prev, 0), ByteVector.empty, TxIn.SEQUENCE_FINAL)), listOf(TxOut(Satoshi(90_000), spk(Script.pay2wpkh(key(1).publicKey())))), 0)
-        val psbt = Psbt(Global(2, tx, emptyList(), emptyList()), listOf(witnessInput(prev, null, listOf(tweakEntry), withPrev = false)), listOf(Output.UnspecifiedOutput(emptyMap(), null, emptyMap(), emptyList())))
+        // Enough keys to cover both parities of d·G: BIP-376 "MUST negate d if the y-coordinate of d·G is odd".
+        val spendKeys = (40..55).map { key(it) }
+        assertEquals(setOf(true, false), spendKeys.map { SilentPaymentSpending.deriveSpendingPrivateKey(it, tweak).publicKey().isEven() }.toSet())
+        for (spendKey in spendKeys) {
+            val prev = receivedOutput(spendKey)
+            assertSpends(spendPsbt(prev, witnessInput(prev, null, listOf(tweakEntry()), withPrev = false)), prev, spendKey)
+        }
+    }
 
-        val signed = (psbt.sign(bSpend, 0) as Either.Right).value
-        assertEquals(64, signed.sig.size())
-        val digest = tx.hashForSigningTaprootKeyPath(0, listOf(prev.txOut[0]), SigHash.SIGHASH_DEFAULT)
-        assertTrue(Crypto.verifySignatureSchnorr(digest, signed.sig, outputKey))
+    @Test
+    fun genericSignRefusesAnInputWithASilentPaymentTweak() {
+        val spendKey = key(14)
+        val prev = receivedOutput(spendKey)
+        val refused = Either.Left(UpdateFailure.SilentPaymentSpendKeyRequired(0))
+        val psbt = spendPsbt(prev, witnessInput(prev, null, listOf(tweakEntry()), withPrev = false))
+        assertEquals(refused, psbt.sign(spendKey, 0))
+        assertEquals(refused, psbt.sign(spendKey, OutPoint(prev, 0)))
+        assertEquals(refused, psbt.sign(spendKey, 0, SignPolicy.Permissive))
+        // Presence is what matters, not whether the value parses.
+        assertEquals(refused, spendPsbt(prev, witnessInput(prev, null, listOf(tweakEntry(ByteArray(31))), withPrev = false)).sign(spendKey, 0))
+        // Nor does the script type: no other kind of input has a use for the field.
+        val p2wpkh = prevTx(Script.pay2wpkh(spendKey.publicKey()), 5)
+        assertEquals(refused, spendPsbt(p2wpkh, witnessInput(p2wpkh, null, listOf(tweakEntry()))).sign(spendKey, 0))
+        val p2pkh = prevTx(Script.pay2pkh(spendKey.publicKey()), 6)
+        val legacy = Input.NonWitnessInput.PartiallySignedNonWitnessInput(
+            p2pkh, 0, null, emptyMap(), emptyMap(), null, emptySet(), emptySet(), emptySet(), emptySet(), listOf(tweakEntry()),
+        )
+        assertEquals(refused, spendPsbt(p2pkh, legacy).sign(spendKey, 0))
+    }
 
-        // Without the tweak the key path check fails (the output key is not BIP-86 of b_spend).
-        val noTweak = psbt.copy(inputs = listOf(witnessInput(prev, null, emptyList(), withPrev = false)))
-        assertTrue(noTweak.sign(bSpend, 0) is Either.Left)
-        // A wrong tweak is refused rather than producing an invalid signature.
-        val wrong = DataEntry(ByteVector("20"), ByteVector(ByteArray(32) { 3 }))
-        val badTweak = psbt.copy(inputs = listOf(witnessInput(prev, null, listOf(wrong), withPrev = false)))
-        val result = badTweak.sign(bSpend, 0)
-        assertTrue("expected CannotSignInput, got $result", (result as? Either.Left)?.value is UpdateFailure.CannotSignInput)
+    @Test
+    fun aTapTweakPassedAsSilentPaymentTweakGetsNoKeyPathSignature() {
+        // The PSBT's creator picks a script tree over our key and passes its TapTweak off as PSBT_IN_SP_TWEAK. The output
+        // key is then exactly priv + tweak, so only the refusal stands between them and a key-path signature.
+        val internal = (60..80).map { key(it) }.first { it.publicKey().isEven() }
+        val root = ByteVector32(ByteArray(32) { 9 })
+        val prev = prevTx(Script.pay2tr(internal.xOnlyPublicKey(), root), 7)
+        val tapTweak = internal.xOnlyPublicKey().tweak(Crypto.TaprootTweak.ScriptTweak(root))
+        assertEquals(Script.pay2trOutputKey(prev.txOut[0].publicKeyScript), SilentPaymentSpending.deriveSpendingPrivateKey(internal, tapTweak).xOnlyPublicKey())
+        val psbt = spendPsbt(prev, witnessInput(prev, null, listOf(tweakEntry(tapTweak.toByteArray())), withPrev = false))
+        assertEquals(Either.Left(UpdateFailure.SilentPaymentSpendKeyRequired(0)), psbt.sign(internal, 0))
+    }
+
+    @Test
+    fun silentPaymentSpendNeedsAMatchingTweak() {
+        val spendKey = key(14)
+        val prev = receivedOutput(spendKey)
+        fun signWith(vararg entries: DataEntry) = spendPsbt(prev, witnessInput(prev, null, entries.toList(), withPrev = false)).signSilentPaymentInput(spendKey, 0)
+        assertCannotSign(signWith(), "no PSBT_IN_SP_TWEAK")
+        assertCannotSign(signWith(tweakEntry(ByteArray(31))), "malformed silent payment tweak")
+        assertCannotSign(signWith(tweakEntry(ByteArray(32) { 0xff.toByte() })), "invalid silent payment tweak")
+        assertCannotSign(signWith(tweakEntry(ByteArray(32) { 3 })), "does not reproduce the output key")
+
+        // A BIP-86 output of the same key is not a silent payment: no fallback to the key path.
+        val bip86 = prevTx(Script.pay2tr(spendKey.xOnlyPublicKey(), null as ScriptTree?), 8)
+        assertCannotSign(spendPsbt(bip86, witnessInput(bip86, withPrev = false)).signSilentPaymentInput(spendKey, 0), "no PSBT_IN_SP_TWEAK")
+    }
+
+    @Test
+    fun silentPaymentSpendIsForTaprootInputsOnly() {
+        val spendKey = key(14)
+        val p2wpkh = prevTx(Script.pay2wpkh(spendKey.publicKey()), 5)
+        assertCannotSign(spendPsbt(p2wpkh, witnessInput(p2wpkh, null, listOf(tweakEntry()))).signSilentPaymentInput(spendKey, 0), "not P2TR")
+        val prev = receivedOutput(spendKey)
+        val noWitnessUtxo = Input.NonWitnessInput.PartiallySignedNonWitnessInput(
+            prev, 0, null, emptyMap(), emptyMap(), null, emptySet(), emptySet(), emptySet(), emptySet(), listOf(tweakEntry()),
+        )
+        assertCannotSign(spendPsbt(prev, noWitnessUtxo).signSilentPaymentInput(spendKey, 0), "PSBT_IN_WITNESS_UTXO")
+        assertTrue(spendPsbt(prev, noWitnessUtxo).signSilentPaymentInput(spendKey, 1) is Either.Left)
+    }
+
+    @Test
+    fun silentPaymentSpendKeepsTheSighashPolicy() {
+        val spendKey = key(14)
+        val prev = receivedOutput(spendKey)
+        val psbt = spendPsbt(prev, witnessInput(prev, SigHash.SIGHASH_NONE, listOf(tweakEntry()), withPrev = false))
+        assertEquals(Either.Left(UpdateFailure.SighashTypeNotAllowed(0, SigHash.SIGHASH_NONE)), psbt.signSilentPaymentInput(spendKey, 0))
+        assertTrue(psbt.signSilentPaymentInput(spendKey, 0, SignPolicy.Permissive) is Either.Right)
+    }
+
+    @Test
+    fun silentPaymentSpendChecksTheDeclaredSpendKey() {
+        val spendKey = key(14)
+        val prev = receivedOutput(spendKey)
+        val declared = spendPsbt(prev, witnessInput(prev, null, listOf(spendKeyEntry(spendKey.publicKey()), tweakEntry()), withPrev = false))
+        assertSpends(declared, prev, spendKey)
+        val other = spendPsbt(prev, witnessInput(prev, null, listOf(spendKeyEntry(key(15).publicKey()), tweakEntry()), withPrev = false))
+        assertCannotSign(other.signSilentPaymentInput(spendKey, 0), "PSBT_IN_SP_SPEND_BIP32_DERIVATION")
     }
 
     // ------------------------------------------------------------------ per-input BIP-375 fields
