@@ -46,7 +46,8 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
      * @param priv private key used to sign the input.
      * @param outPoint input that should be signed.
      * @param policy what the signer is willing to sign; defaults to the strict [SignPolicy.Default].
-     * @return the psbt with a partial signature added (other inputs will not be modified).
+     * @return the psbt with a partial signature added (other inputs will not be modified). For v2, `PSBT_GLOBAL_TX_MODIFIABLE`
+     * no longer allows changes that would break the signature (BIP-370).
      */
     fun sign(priv: PrivateKey, outPoint: OutPoint, policy: SignPolicy = SignPolicy.Default): Either<UpdateFailure, SignPsbtResult> {
         val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outPoint }
@@ -67,12 +68,13 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
      * @param priv private key used to sign the input.
      * @param inputIndex index of the input that should be signed.
      * @param policy what the signer is willing to sign; defaults to the strict [SignPolicy.Default].
-     * @return the psbt with a partial signature added (other inputs will not be modified).
+     * @return the psbt with a partial signature added (other inputs will not be modified). For v2, `PSBT_GLOBAL_TX_MODIFIABLE`
+     * no longer allows changes that would break the signature (BIP-370).
      */
     fun sign(priv: PrivateKey, inputIndex: Int, policy: SignPolicy = SignPolicy.Default): Either<UpdateFailure, SignPsbtResult> {
         if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
         val input = inputs[inputIndex]
-        return sign(priv, inputIndex, input, global, policy, isSpendKey = false).map { SignPsbtResult(this.copy(inputs = inputs.updated(inputIndex, it.first)), it.second) }
+        return sign(priv, inputIndex, input, global, policy, isSpendKey = false).map { SignPsbtResult(withSignedInput(inputIndex, it.first), it.second) }
     }
 
     /**
@@ -102,12 +104,31 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
      * @param spendKey the wallet's silent payment spend private key (`b_spend`).
      * @param inputIndex index of the input that should be signed.
      * @param policy what the signer is willing to sign; defaults to the strict [SignPolicy.Default].
-     * @return the psbt with a taproot key path signature added (other inputs will not be modified).
+     * @return the psbt with a taproot key path signature added (other inputs will not be modified). For v2,
+     * `PSBT_GLOBAL_TX_MODIFIABLE` no longer allows changes that would break the signature (BIP-370).
      */
     fun signSilentPaymentInput(spendKey: PrivateKey, inputIndex: Int, policy: SignPolicy = SignPolicy.Default): Either<UpdateFailure, SignPsbtResult> {
         if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
         val input = inputs[inputIndex]
-        return sign(spendKey, inputIndex, input, global, policy, isSpendKey = true).map { SignPsbtResult(this.copy(inputs = inputs.updated(inputIndex, it.first)), it.second) }
+        return sign(spendKey, inputIndex, input, global, policy, isSpendKey = true).map { SignPsbtResult(withSignedInput(inputIndex, it.first), it.second) }
+    }
+
+    /**
+     * This PSBT with [signed] in place of the input at [inputIndex], and `PSBT_GLOBAL_TX_MODIFIABLE` updated for the
+     * signature just added. BIP-370: "a signer must update the PSBT_GLOBAL_TX_MODIFIABLE field after signing inputs so
+     * that it accurately reflects the state of the PSBT". Bits are only ever taken away from what a constructor may do.
+     */
+    private fun withSignedInput(inputIndex: Int, signed: Input): Psbt {
+        val updated = this.copy(inputs = inputs.updated(inputIndex, signed))
+        if (global.version < 2) return updated // the field is not allowed there
+        val sighashType = signed.sighashType ?: SigHash.SIGHASH_ALL // or SIGHASH_DEFAULT, which commits to the same
+        var flags = global.txModifiable?.toInt() ?: 0
+        if (!SigHash.isAnyoneCanPay(sighashType)) flags = flags and INPUTS_MODIFIABLE.inv()
+        if (!SigHash.isHashNone(sighashType)) flags = flags and OUTPUTS_MODIFIABLE.inv()
+        if (SigHash.isHashSingle(sighashType)) flags = flags or HAS_SIGHASH_SINGLE
+        // An absent field already says that nothing is modifiable, so it is added only to state SIGHASH_SINGLE.
+        val txModifiable = if (global.txModifiable == null && flags == 0) null else flags.toByte()
+        return updated.copy(global = global.copy(txModifiable = txModifiable))
     }
 
     /** @param isSpendKey whether the caller vouched that [priv] is a silent payment spend key, which `PSBT_IN_SP_TWEAK` applies to. */
@@ -532,6 +553,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
         /** Bits of `PSBT_GLOBAL_TX_MODIFIABLE` (BIP-370). */
         private const val INPUTS_MODIFIABLE = 0x01
         private const val OUTPUTS_MODIFIABLE = 0x02
+        private const val HAS_SIGHASH_SINGLE = 0x04
 
         private const val SIGHASH_MISMATCH = "cannot finalize: a signature does not match PSBT_IN_SIGHASH_TYPE"
 
@@ -555,6 +577,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
                     val global = psbts[0].global.copy(
                         unknown = combineUnknown(psbts.map { it.global.unknown }),
                         extendedPublicKeys = combineExtendedPublicKeys(psbts.map { it.global.extendedPublicKeys }),
+                        txModifiable = mergeTxModifiable(psbts),
                         explicitVersion = psbts.any { it.global.explicitVersion },
                         inputsOmittingSequence = psbts.map { it.global.inputsOmittingSequence }.reduce { a, b -> a intersect b }
                     )
@@ -566,6 +589,18 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
                     Either.Right(combined)
                 }
             }
+        }
+
+        /**
+         * `PSBT_GLOBAL_TX_MODIFIABLE` for a PSBT made from [psbts], in any order: inputs or outputs are modifiable only if
+         * every PSBT says so, as a signature in any of them may rule it out, and an absent field says they are not. Every
+         * other bit is kept if any PSBT has it. The first PSBT decides the version, and v0 does not allow the field.
+         */
+        private fun mergeTxModifiable(psbts: Array<out Psbt>): Byte? {
+            if (psbts[0].global.version < 2 || psbts.all { it.global.txModifiable == null }) return psbts[0].global.txModifiable
+            val flags = psbts.map { it.global.txModifiable?.toInt() ?: 0 }
+            val modifiable = INPUTS_MODIFIABLE or OUTPUTS_MODIFIABLE
+            return ((flags.reduce(Int::and) and modifiable) or (flags.reduce(Int::or) and modifiable.inv())).toByte()
         }
 
         private fun combineUnknown(unknowns: List<List<DataEntry>>): List<DataEntry> = unknowns.flatten().associateBy { it.key }.values.toList()
@@ -626,6 +661,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
                         ),
                         extendedPublicKeys = psbts.flatMap { it.global.extendedPublicKeys }.distinct(),
                         unknown = psbts.flatMap { it.global.unknown }.distinct(),
+                        txModifiable = mergeTxModifiable(psbts),
                         explicitVersion = psbts.any { it.global.explicitVersion },
                         // The inputs are distinct (checked above), so each keeps whatever its own PSBT said.
                         inputsOmittingSequence = psbts.flatMap { it.global.inputsOmittingSequence }.toSet()
