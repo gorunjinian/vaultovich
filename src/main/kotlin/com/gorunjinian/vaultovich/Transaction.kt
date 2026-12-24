@@ -287,6 +287,33 @@ data class TxOut(@JvmField val amount: Satoshi, @JvmField val publicKeyScript: B
     override fun serializer(): BtcSerializer<TxOut> = TxOut
 }
 
+/**
+ * The hashes over all inputs and outputs of [tx] that every signature hash commits to, each computed at most once: computing
+ * them again for every input makes signing quadratic. BIP-341 uses these single SHA256 hashes, and BIP-143 hashes them once more.
+ */
+internal class SighashMidstate(private val tx: Transaction) {
+    val prevouts: ByteArray by lazy { Transaction.prevoutsSha256(tx) }
+    val sequences: ByteArray by lazy { Transaction.sequencesSha256(tx) }
+    val outputs: ByteArray by lazy { Transaction.outputsSha256(tx) }
+
+    /** The BIP-341 hashes over the spent [outputs], in input order. */
+    class SpentOutputs(outputs: List<TxOut>) {
+        val outputs: List<TxOut> = outputs.toList()
+        val amounts: ByteArray by lazy { Transaction.amountsSha256(this.outputs) }
+        val scriptPubkeys: ByteArray by lazy { Transaction.scriptPubkeysSha256(this.outputs) }
+    }
+
+    @Volatile
+    private var lastSpentOutputs: SpentOutputs? = null
+
+    /**
+     * The hashes for [outputs], which aren't part of the transaction: a caller may pass others the next time. They are
+     * therefore compared on every call, which costs little next to hashing them, as they are usually the same objects.
+     */
+    fun spentOutputs(outputs: List<TxOut>): SpentOutputs =
+        lastSpentOutputs?.takeIf { it.outputs == outputs } ?: SpentOutputs(outputs).also { lastSpentOutputs = it }
+}
+
 data class Transaction(
     @JvmField val version: Long,
     @JvmField val txIn: List<TxIn>,
@@ -303,6 +330,9 @@ data class Transaction(
     val hash: TxHash by lazy { TxHash(Crypto.hash256(write(this, SERIALIZE_TRANSACTION_NO_WITNESS))) }
 
     val txid: TxId get() = TxId(hash)
+
+    /** Like [hash], computed on first use, and not shared with any `copy()`. */
+    internal val sighashMidstate: SighashMidstate by lazy { SighashMidstate(this) }
 
     /**
      * @param i         index of the tx input to update
@@ -391,14 +421,15 @@ data class Transaction(
         writeUInt32(lockTime.toUInt(), out)
         val inputType = sighashType and SigHash.SIGHASH_INPUT_MASK
         if (inputType != SigHash.SIGHASH_ANYONECANPAY) {
-            out.write(prevoutsSha256(this))
-            out.write(amountsSha256(inputs))
-            out.write(scriptPubkeysSha256(inputs))
-            out.write(sequencesSha256(this))
+            val spentOutputs = sighashMidstate.spentOutputs(inputs)
+            out.write(sighashMidstate.prevouts)
+            out.write(spentOutputs.amounts)
+            out.write(spentOutputs.scriptPubkeys)
+            out.write(sighashMidstate.sequences)
         }
         val outputType = if (sighashType == SigHash.SIGHASH_DEFAULT) SigHash.SIGHASH_ALL else sighashType and SigHash.SIGHASH_OUTPUT_MASK
         if (outputType == SigHash.SIGHASH_ALL) {
-            out.write(outputsSha256(this))
+            out.write(sighashMidstate.outputs)
         }
         return out.toByteArray()
     }
@@ -486,21 +517,15 @@ data class Transaction(
         when (signatureVersion) {
             SigVersion.SIGVERSION_WITNESS_V0 -> {
                 val hashPrevOut = if (!SigHash.isAnyoneCanPay(sighashType)) {
-                    val arrays = txIn.map { it.outPoint }.map { OutPoint.write(it, PROTOCOL_VERSION) }
-                    val concatenated = arrays.fold(ByteArray(0)) { acc, b -> acc + b }
-                    Crypto.hash256(concatenated)
+                    Crypto.sha256(sighashMidstate.prevouts)
                 } else ByteArray(32)
 
                 val hashSequence = if (!SigHash.isAnyoneCanPay(sighashType) && !SigHash.isHashSingle(sighashType) && !SigHash.isHashNone(sighashType)) {
-                    val arrays = txIn.map { it.sequence }.map { writeUInt32(it.toUInt()) }
-                    val concatenated = arrays.fold(ByteArray(0)) { acc, b -> acc + b }
-                    Crypto.hash256(concatenated)
+                    Crypto.sha256(sighashMidstate.sequences)
                 } else ByteArray(32)
 
                 val hashOutputs = if (!SigHash.isHashSingle(sighashType) && !SigHash.isHashNone(sighashType)) {
-                    val arrays = txOut.map { TxOut.write(it, PROTOCOL_VERSION) }
-                    val concatenated = arrays.fold(ByteArray(0)) { acc, b -> acc + b }
-                    Crypto.hash256(concatenated)
+                    Crypto.sha256(sighashMidstate.outputs)
                 } else if (SigHash.isHashSingle(sighashType) && inputIndex < txOut.count()) {
                     Crypto.hash256(TxOut.write(txOut[inputIndex], PROTOCOL_VERSION))
                 } else ByteArray(32)
