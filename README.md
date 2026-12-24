@@ -61,6 +61,10 @@ val relaxed = psbt.sign(privateKey, inputIndex, SignPolicy(trustWitnessUtxo = tr
 // the tweak is the host's choice, so it is only ever added to the key you name as your spend key.
 val spent = psbt.signSilentPaymentInput(spendKey, inputIndex)
 
+// Check that outputs to silent payment addresses really pay them, before showing an address to the user
+// (BIP-375). sign() doesn't check this; extract() does.
+val verified = psbt.verifySilentPaymentOutputs()
+
 // Decide which outputs are ours (change) before showing a transaction. The script is rebuilt
 // from the account xpub the device holds; a host-supplied fingerprint or path proves nothing.
 val ours = SingleSigAccount(masterFingerprint, KeyPath("m/84'/0'/0'"), accountXpub, ScriptType.P2WPKH)
