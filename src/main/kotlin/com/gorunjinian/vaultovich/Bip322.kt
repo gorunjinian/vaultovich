@@ -157,13 +157,14 @@ object Bip322 {
 
     /**
      * Verify a BIP-322 simple signature for a single-sig P2WPKH or P2TR address (key-path spend —
-     * the forms Sparrow produces, including for silent-payment receive addresses). Returns false
-     * for any malformed input rather than throwing.
+     * the forms Sparrow produces, including for silent-payment receive addresses). As BIP-322 requires,
+     * ECDSA signatures must be strict DER with a low S, and the sighash type SIGHASH_ALL (or
+     * SIGHASH_DEFAULT for P2TR). Returns false for any malformed input rather than throwing.
      */
     fun verifySimple(address: String, message: String, signatureBase64: String, chainHash: BlockHash): Boolean {
         val trimmed = signatureBase64.trim().removePrefix(SIMPLE_PREFIX)
         val witness = try {
-            ScriptWitness.read(Base64.getDecoder().decode(trimmed))
+            ScriptWitness.readFully(Base64.getDecoder().decode(trimmed))
         } catch (_: Exception) {
             return false
         }
@@ -185,8 +186,8 @@ object Bip322 {
         val sig = witness.stack.singleOrNull() ?: return false
         val sighashType = when (sig.size()) {
             64 -> SigHash.SIGHASH_DEFAULT
-            // A 65-byte signature with sighash byte 0x00 is invalid per BIP-341.
-            65 -> (sig[64].toInt() and 0xff).takeIf { it != 0 } ?: return false
+            // BIP-322 allows no other type, and BIP-341 no explicit SIGHASH_DEFAULT.
+            65 -> SigHash.SIGHASH_ALL.takeIf { sig[64] == it.toByte() } ?: return false
             else -> return false
         }
         val outputKey = Script.pay2trOutputKey(scriptBytes) ?: return false
@@ -208,11 +209,12 @@ object Bip322 {
         val program = (script.getOrNull(1) as? OP_PUSHDATA)?.data ?: return false
         if (program != ByteVector(publicKey.hash160())) return false
 
-        val sighashType = sigWithType[sigWithType.size() - 1].toInt() and 0xff
-        if (sighashType == 0) return false
+        // BIP-322 requires SIGHASH_ALL, strict DER and a low S, without which one signature has several valid forms.
+        if (sigWithType[sigWithType.size() - 1] != SigHash.SIGHASH_ALL.toByte()) return false
+        if (!Crypto.checkSignatureEncoding(sigWithType.toByteArray(), ScriptFlags.SCRIPT_VERIFY_STRICTENC or ScriptFlags.SCRIPT_VERIFY_LOW_S)) return false
         val scriptCode = Script.pay2pkh(publicKey)
         return try {
-            val sighash = toSignTx.hashForSigning(0, scriptCode, sighashType, Satoshi(0), SigVersion.SIGVERSION_WITNESS_V0)
+            val sighash = toSignTx.hashForSigning(0, scriptCode, SigHash.SIGHASH_ALL, Satoshi(0), SigVersion.SIGVERSION_WITNESS_V0)
             val compactSig = Crypto.der2compact(sigWithType.take(sigWithType.size() - 1).toByteArray())
             Crypto.verifySignature(sighash, compactSig, publicKey)
         } catch (_: Exception) {
