@@ -64,6 +64,13 @@ class SilentPaymentVerificationTest {
     }
 
     @Test
+    fun theReaderRefusesEveryVectorThatMustNotParse() {
+        val malformed = vectors.filter { it.task == "fail_deserialize" }
+        assertEquals(11, malformed.size)
+        assertEquals(emptyList<String>(), malformed.filter { Psbt.read(it.psbt) is Either.Right }.map { it.description })
+    }
+
+    @Test
     fun acceptsEveryCompleteVector() {
         val complete = vectors.filter { it.valid && it.task == "finalize" }
         assertEquals(20, complete.size)

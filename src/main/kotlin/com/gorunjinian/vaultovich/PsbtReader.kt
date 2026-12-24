@@ -49,6 +49,7 @@ internal object PsbtReader {
             if (unknown.any(Bip374Fields::isGlobalSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
             PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.global)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
             if (unknown.haveKeyData(keylessGlobalTypes)) return Either.Left(ParseFailure.InvalidContent)
+            if (PsbtFieldFormats.firstViolation(unknown, PsbtFieldFormats.global) != null) return Either.Left(ParseFailure.InvalidContent)
             val tx = known.findSingle(0x00)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidGlobalTx("global tx key must contain exactly 1 byte"))
@@ -107,7 +108,8 @@ internal object PsbtReader {
             if (unknown.any(Bip374Fields::isInputSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
             PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.input)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
             if (unknown.haveKeyData(keylessInputTypes)) return Either.Left(ParseFailure.InvalidTxInput(KEY_DATA_NOT_ALLOWED))
-            if (unknown.any { UncompressedKeyFields.isInputDerivation(it) && !it.hasDerivationPathSize() }) return Either.Left(ParseFailure.InvalidTxInput(INVALID_DERIVATION))
+            PsbtFieldFormats.firstViolation(unknown, PsbtFieldFormats.input)?.let { return Either.Left(ParseFailure.InvalidTxInput(it)) }
+            if (unknown.any { UncompressedKeyFields.isInputDerivation(it) && !PsbtFieldFormats.isDerivationPath(it.value) }) return Either.Left(ParseFailure.InvalidTxInput(INVALID_DERIVATION))
             val nonWitnessUtxo = known.findSingle(0x00)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo key must contain exactly 1 byte"))
@@ -168,7 +170,7 @@ internal object PsbtReader {
             val derivationPaths = known.filter { it.key[0] == 0x06.toByte() }.map {
                 when {
                     it.key.size() != 34 -> return Either.Left(ParseFailure.InvalidTxInput("bip32 derivation public key must be compressed (33 bytes) or uncompressed (65 bytes)"))
-                    !it.hasDerivationPathSize() -> return Either.Left(ParseFailure.InvalidTxInput(INVALID_DERIVATION))
+                    !PsbtFieldFormats.isDerivationPath(it.value) -> return Either.Left(ParseFailure.InvalidTxInput(INVALID_DERIVATION))
                     else -> {
                         val publicKey = PublicKey(it.key.drop(1))
                         val masterKeyFingerprint = Pack.int32BE(it.value.take(4).toByteArray()).toUInt().toLong()
@@ -281,7 +283,8 @@ internal object PsbtReader {
             if (unknown.any(Bip374Fields::isOutputSilentPaymentEntry)) return Either.Left(ParseFailure.InvalidPsbtVersion("silent payment fields require PSBT v2"))
             PsbtV2OnlyFields.firstIn(unknown, PsbtV2OnlyFields.output)?.let { return Either.Left(ParseFailure.InvalidPsbtVersion("$it requires PSBT v2")) }
             if (unknown.haveKeyData(keylessOutputTypes)) return Either.Left(ParseFailure.InvalidTxOutput(KEY_DATA_NOT_ALLOWED))
-            if (unknown.any { UncompressedKeyFields.isOutputDerivation(it) && !it.hasDerivationPathSize() }) return Either.Left(ParseFailure.InvalidTxOutput(INVALID_DERIVATION))
+            PsbtFieldFormats.firstViolation(unknown, PsbtFieldFormats.output)?.let { return Either.Left(ParseFailure.InvalidTxOutput(it)) }
+            if (unknown.any { UncompressedKeyFields.isOutputDerivation(it) && !PsbtFieldFormats.isDerivationPath(it.value) }) return Either.Left(ParseFailure.InvalidTxOutput(INVALID_DERIVATION))
             val redeemScript = known.findSingle(0x00)?.let {
                 when {
                     it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("redeem script key must contain exactly 1 byte"))
@@ -297,7 +300,7 @@ internal object PsbtReader {
             val derivationPaths = known.filter { it.key[0] == 0x02.toByte() }.map {
                 when {
                     it.key.size() != 34 -> return Either.Left(ParseFailure.InvalidTxOutput("bip32 derivation public key must be compressed (33 bytes) or uncompressed (65 bytes)"))
-                    !it.hasDerivationPathSize() -> return Either.Left(ParseFailure.InvalidTxOutput(INVALID_DERIVATION))
+                    !PsbtFieldFormats.isDerivationPath(it.value) -> return Either.Left(ParseFailure.InvalidTxOutput(INVALID_DERIVATION))
                     else -> {
                         val publicKey = PublicKey(it.key.drop(1))
                         val masterKeyFingerprint = Pack.int32BE(it.value.take(4).toByteArray()).toUInt().toLong()
@@ -356,6 +359,7 @@ internal object PsbtReader {
 val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         val (knownGlobal, unknownGlobal) = globalMap.partition { globalKeyTypes.contains(it.key[0]) }
         if (unknownGlobal.haveKeyData(keylessGlobalTypes)) return Either.Left(ParseFailure.InvalidContent)
+        if (PsbtFieldFormats.firstViolation(unknownGlobal, PsbtFieldFormats.global) != null) return Either.Left(ParseFailure.InvalidContent)
 
         val txVersion = knownGlobal.findSingle(0x02)?.let {
             when {
@@ -544,7 +548,8 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         val keyTypes = setOf<Byte>(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x13, 0x16, 0x17, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10)
         val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) && !UncompressedKeyFields.isInputEntry(it) }
         if (unknown.haveKeyData(keylessInputTypes)) return Either.Left(ParseFailure.InvalidTxInput(KEY_DATA_NOT_ALLOWED))
-        if (unknown.any { UncompressedKeyFields.isInputDerivation(it) && !it.hasDerivationPathSize() }) return Either.Left(ParseFailure.InvalidTxInput(INVALID_DERIVATION))
+        PsbtFieldFormats.firstViolation(unknown, PsbtFieldFormats.input)?.let { return Either.Left(ParseFailure.InvalidTxInput(it)) }
+        if (unknown.any { UncompressedKeyFields.isInputDerivation(it) && !PsbtFieldFormats.isDerivationPath(it.value) }) return Either.Left(ParseFailure.InvalidTxInput(INVALID_DERIVATION))
         val nonWitnessUtxo = known.findSingle(0x00)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo key must contain exactly 1 byte"))
@@ -587,7 +592,7 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         val derivationPaths = known.filter { it.key[0] == 0x06.toByte() }.map {
             when {
                 it.key.size() != 34 -> return Either.Left(ParseFailure.InvalidTxInput("bip32 derivation public key must be compressed (33 bytes) or uncompressed (65 bytes)"))
-                !it.hasDerivationPathSize() -> return Either.Left(ParseFailure.InvalidTxInput(INVALID_DERIVATION))
+                !PsbtFieldFormats.isDerivationPath(it.value) -> return Either.Left(ParseFailure.InvalidTxInput(INVALID_DERIVATION))
                 else -> {
                     val publicKey = PublicKey(it.key.drop(1))
                     val masterKeyFingerprint = Pack.int32BE(it.value.take(4).toByteArray()).toUInt().toLong()
@@ -695,7 +700,10 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         val keyTypes = setOf<Byte>(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07)
         val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) && !UncompressedKeyFields.isOutputDerivation(it) }
         if (unknown.haveKeyData(keylessOutputTypes)) return Either.Left(ParseFailure.InvalidTxOutput(KEY_DATA_NOT_ALLOWED))
-        if (unknown.any { UncompressedKeyFields.isOutputDerivation(it) && !it.hasDerivationPathSize() }) return Either.Left(ParseFailure.InvalidTxOutput(INVALID_DERIVATION))
+        PsbtFieldFormats.firstViolation(unknown, PsbtFieldFormats.output)?.let { return Either.Left(ParseFailure.InvalidTxOutput(it)) }
+        val hasLabel = unknown.any { it.key[0] == Bip374Fields.PSBT_OUT_SP_V0_LABEL }
+        if (hasLabel && unknown.none { it.key[0] == Bip374Fields.PSBT_OUT_SP_V0_INFO }) return Either.Left(ParseFailure.InvalidTxOutput("PSBT_OUT_SP_V0_LABEL requires PSBT_OUT_SP_V0_INFO"))
+        if (unknown.any { UncompressedKeyFields.isOutputDerivation(it) && !PsbtFieldFormats.isDerivationPath(it.value) }) return Either.Left(ParseFailure.InvalidTxOutput(INVALID_DERIVATION))
         val redeemScript = known.findSingle(0x00)?.let {
             when {
                 it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("redeem script key must contain exactly 1 byte"))
@@ -711,7 +719,7 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
         val derivationPaths = known.filter { it.key[0] == 0x02.toByte() }.map {
             when {
                 it.key.size() != 34 -> return Either.Left(ParseFailure.InvalidTxOutput("bip32 derivation public key must be compressed (33 bytes) or uncompressed (65 bytes)"))
-                !it.hasDerivationPathSize() -> return Either.Left(ParseFailure.InvalidTxOutput(INVALID_DERIVATION))
+                !PsbtFieldFormats.isDerivationPath(it.value) -> return Either.Left(ParseFailure.InvalidTxOutput(INVALID_DERIVATION))
                 else -> {
                     val publicKey = PublicKey(it.key.drop(1))
                     val masterKeyFingerprint = Pack.int32BE(it.value.take(4).toByteArray()).toUInt().toLong()
@@ -813,9 +821,6 @@ val globalKeyTypes = setOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xfb.toByte())
     private val keylessOutputTypes = setOf<Byte>(0x09, 0x0a)
     private const val KEY_DATA_NOT_ALLOWED = "a key without data must contain exactly 1 byte"
     private const val INVALID_DERIVATION = "bip32 derivation must contain master key fingerprint and child indexes"
-
-    /** Whether the value can be a master key fingerprint and child indexes, of 4 bytes each. */
-    private fun DataEntry.hasDerivationPathSize(): Boolean = value.size() >= 4 && value.size() % 4 == 0
 
     private fun List<DataEntry>.haveKeyData(keylessTypes: Set<Byte>): Boolean = any { it.key.size() != 1 && it.key[0] in keylessTypes }
 

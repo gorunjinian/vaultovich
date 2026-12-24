@@ -14,6 +14,9 @@ object Bip371Fields {
     /** `PSBT_IN_TAP_SCRIPT_SIG`: keyed by x-only key and leaf hash, value = a 64 or 65-byte script-path signature. */
     const val PSBT_IN_TAP_SCRIPT_SIG: Byte = 0x14
 
+    /** `PSBT_IN_TAP_LEAF_SCRIPT`: keyed by a control block, value = the leaf script followed by its one-byte leaf version. */
+    const val PSBT_IN_TAP_LEAF_SCRIPT: Byte = 0x15
+
     /**
      * `PSBT_IN_TAP_MERKLE_ROOT`: empty key, value = the 32-byte root of the taproot script tree the
      * spent output commits to. Its presence means the output is *not* a plain BIP-86 key-path

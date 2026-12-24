@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.util.Base64
 
 /**
  * BIP-174: "If any key or value does not match the specified format for that type, the PSBT must be considered invalid.
@@ -97,8 +98,8 @@ class PsbtStrictFormatTest {
         val out = ByteArrayOutputStream()
         out.write(byteArrayOf(0x70, 0x73, 0x62, 0x74, 0xff.toByte()))
         fun writeBytes(bytes: ByteVector) {
-            require(bytes.size() < 0xfd) { "test fixtures stay below the one-byte varint limit" }
-            out.write(bytes.size())
+            require(bytes.size() <= 0xffff) { "test fixtures stay below the three-byte varint limit" }
+            if (bytes.size() < 0xfd) out.write(bytes.size()) else out.write(byteArrayOf(0xfd.toByte(), bytes.size().toByte(), (bytes.size() shr 8).toByte()))
             out.write(bytes.toByteArray())
         }
         maps.forEach { map ->
@@ -206,6 +207,95 @@ class PsbtStrictFormatTest {
         // The value has to be a derivation path whatever the form of the key.
         for (maps in listOf(v0, v2)) for ((map, type) in listOf(1 to 0x06, 2 to 0x02)) for (k in listOf(compressed, uncompressed)) for (size in listOf(0, 3, 5)) {
             assertInvalid("map $map, path of $size bytes", edit(maps, map) { it + entry(type, k, ByteArray(size)) })
+        }
+    }
+
+    // ------------------------------------------------------------------ fields that stay in `unknown`
+
+    /** Asserts that each of [good] is kept as it is by read and write, and that the PSBT is refused with any of [bad]. */
+    private fun checkField(name: String, versions: List<List<List<DataEntry>>>, map: Int, good: List<DataEntry>, bad: List<DataEntry>) {
+        for (maps in versions) {
+            fun with(entry: DataEntry) = edit(maps, map) { it.filterNot { e -> e.key == entry.key } + entry }
+            for (entry in good) {
+                val psbt = read(with(entry))
+                val reread = (Psbt.read(Psbt.write(psbt)) as Either.Right).value
+                for (p in listOf(psbt, reread)) assertTrue("$name: ${entry.key}", listOf(p.global.unknown, p.inputs[0].unknown, p.outputs[0].unknown)[map].contains(entry))
+            }
+            for (entry in bad) assertInvalid("$name: ${entry.key.size() - 1} bytes of key data, value of ${entry.value.size()} bytes", with(entry))
+        }
+    }
+
+    private val point = key.publicKey().value.toByteArray()
+    /** Compressed in form, but no point has this x coordinate: it is above the field size. */
+    private val notAPoint = byteArrayOf(2) + ByteArray(32) { -1 }
+    private val xOnly = key.xOnlyPublicKey().value.toByteArray()
+    private val both = listOf(v0, v2)
+
+    @Test
+    fun taprootScriptFields() {
+        val leaf = xOnly + ByteArray(32) { 3 }
+        checkField("PSBT_IN_TAP_SCRIPT_SIG", both, 1,
+            listOf(entry(0x14, leaf, ByteArray(64)), entry(0x14, leaf, ByteArray(65) { 1 })),
+            listOf(63, 66, 0).map { entry(0x14, leaf, ByteArray(it)) } + listOf(0, 32, 63, 65).map { entry(0x14, ByteArray(it), ByteArray(64)) })
+        val script = byteArrayOf(0x51, 0xc0.toByte())
+        checkField("PSBT_IN_TAP_LEAF_SCRIPT", both, 1,
+            // The last one is an empty script: the value is the leaf version only.
+            listOf(33, 65, 33 + 32 * 128).map { entry(0x15, ByteArray(it) { 0xc0.toByte() }, script) } + entry(0x15, ByteArray(33), byteArrayOf(0xc0.toByte())),
+            listOf(0, 1, 32, 34, 64, 66, 33 + 32 * 129).map { entry(0x15, ByteArray(it), script) } + entry(0x15, ByteArray(33), byteArrayOf()))
+        checkField("PSBT_IN_TAP_MERKLE_ROOT", both, 1, listOf(entry(0x18, ByteArray(32) { 9 })), listOf(0, 31, 33).map { entry(0x18, ByteArray(it)) })
+    }
+
+    @Test
+    fun musig2Fields() {
+        for ((name, map, type) in listOf(Triple("PSBT_IN_MUSIG2_PARTICIPANT_PUBKEYS", 1, 0x1a), Triple("PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS", 2, 0x08))) {
+            checkField(name, both, map,
+                listOf(entry(type, point, point), entry(type, point, point + point + point), entry(type, point, byteArrayOf())),
+                listOf(byteArrayOf(), xOnly, point + 0, notAPoint).map { entry(type, it, point) } + listOf(xOnly, point + xOnly, point + 0, point + notAPoint).map { entry(type, point, it) })
+        }
+        for ((name, type, size) in listOf(Triple("PSBT_IN_MUSIG2_PUB_NONCE", 0x1b, 66), Triple("PSBT_IN_MUSIG2_PARTIAL_SIG", 0x1c, 32))) {
+            val value = ByteArray(size) { 2 }
+            checkField(name, both, 1,
+                listOf(entry(type, point + point, value), entry(type, point + point + ByteArray(32), value)),
+                listOf(byteArrayOf(), point, xOnly + point, point + xOnly, point + point + ByteArray(31), point + point + ByteArray(33), notAPoint + point, point + notAPoint).map { entry(type, it, value) } +
+                    listOf(0, size - 1, size + 1).map { entry(type, point + point, ByteArray(it)) })
+        }
+    }
+
+    @Test
+    fun silentPaymentFields() {
+        val proof = ByteArray(64) { 4 }
+        val badKeys = listOf(byteArrayOf(), xOnly, point + 0, notAPoint)
+        for ((map, share, dleq) in listOf(Triple(0, 0x07, 0x08), Triple(1, 0x1d, 0x1e))) {
+            checkField("ECDH share", listOf(v2), map, listOf(entry(share, point, point)), badKeys.map { entry(share, it, point) } + badKeys.map { entry(share, point, it) })
+            checkField("DLEQ proof", listOf(v2), map, listOf(entry(dleq, point, proof)), badKeys.map { entry(dleq, it, proof) } + listOf(0, 63, 65).map { entry(dleq, point, ByteArray(it)) })
+            // BIP-375 excludes them from v0. A key of another length used to hide them from that check.
+            for (type in listOf(share, dleq)) for (k in badKeys + point) assertInvalid("v0 type $type", edit(v0, map) { it + entry(type, k, if (type == share) point else proof) })
+        }
+        checkField("PSBT_IN_SP_SPEND_BIP32_DERIVATION", listOf(v2), 1,
+            listOf(4, 8, 20).map { entry(0x1f, point, ByteArray(it)) },
+            badKeys.map { entry(0x1f, it, ByteArray(4)) } + listOf(0, 3, 5).map { entry(0x1f, point, ByteArray(it)) })
+        checkField("PSBT_IN_SP_TWEAK", listOf(v2), 1, listOf(entry(0x20, ByteArray(32) { 6 })), listOf(0, 31, 33).map { entry(0x20, ByteArray(it)) })
+        checkField("PSBT_OUT_SP_V0_INFO", listOf(v2), 2,
+            listOf(entry(0x09, point + point)),
+            listOf(byteArrayOf(), point, point + xOnly, point + point + 0, notAPoint + point, point + notAPoint).map { entry(0x09, it) })
+        checkField("PSBT_OUT_SP_V0_LABEL", listOf(v2), 2, listOf(entry(0x0a, int32(7))), listOf(0, 3, 5).map { entry(0x0a, ByteArray(it)) })
+        assertInvalid("label without info", edit(v2, 2) { map -> map.filterNot { it.isType(0x09) } })
+        read(edit(v2, 2) { map -> map.filterNot { it.isType(0x0a) } })
+    }
+
+    @Test
+    fun bip371AndBip373Vectors() {
+        val vectors = javaClass.getResourceAsStream("/bip371_bip373_test_vectors.tsv")!!.bufferedReader().readLines().filterNot { it.startsWith("#") }.map { it.split("\t") }
+        assertEquals(mapOf("371 valid" to 6, "371 invalid" to 11, "373 valid" to 14, "373 invalid" to 10), vectors.groupingBy { "${it[0]} ${it[1]}" }.eachCount())
+        for ((bip, kind, description, base64) in vectors) {
+            val result = Psbt.read(Base64.getDecoder().decode(base64))
+            if (kind == "valid") {
+                assertTrue("BIP-$bip $description: $result", result is Either.Right)
+                val psbt = (result as Either.Right).value
+                assertEquals(description, psbt, (Psbt.read(Psbt.write(psbt)) as Either.Right).value)
+            } else {
+                assertTrue("BIP-$bip $description: accepted", result is Either.Left)
+            }
         }
     }
 

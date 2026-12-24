@@ -1,5 +1,6 @@
 package com.gorunjinian.vaultovich.silentpayments
 
+import com.gorunjinian.vaultovich.Bip371Fields
 import com.gorunjinian.vaultovich.ByteVector
 import com.gorunjinian.vaultovich.ByteVector32
 import com.gorunjinian.vaultovich.Crypto
@@ -134,7 +135,7 @@ private class SilentPaymentVerifier(private val psbt: Psbt) {
         val nums = XonlyPublicKey(SilentPaymentInputs.NUMS_H)
         val declaredRoot = input.taprootMerkleRoot.takeIf { input.taprootInternalKey == nums }
         val leafScripts = input.unknown
-            .filter { it.key[0] == PSBT_IN_TAP_LEAF_SCRIPT && it.value.size() > 0 }
+            .filter { it.key[0] == Bip371Fields.PSBT_IN_TAP_LEAF_SCRIPT && it.value.size() > 0 }
             .map { it.value.take(it.value.size() - 1) to it.key.drop(1) }
         val spentLeaf = input.scriptWitness?.stack?.let { SilentPaymentInputs.scriptPathLeaf(it) }
         val roots = listOfNotNull(declaredRoot) + (leafScripts + listOfNotNull(spentLeaf)).mapNotNull { (script, controlBlock) -> numsMerkleRoot(script, controlBlock) }
@@ -158,9 +159,5 @@ private class SilentPaymentVerifier(private val psbt: Psbt) {
     private fun combine(keys: List<PublicKey>): PublicKey? {
         if (keys.any { !it.isValid() }) fail("a public key or ECDH share is not a valid point")
         return PublicKey.combine(keys)
-    }
-
-    private companion object {
-        const val PSBT_IN_TAP_LEAF_SCRIPT: Byte = 0x15
     }
 }
