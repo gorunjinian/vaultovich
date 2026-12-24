@@ -59,6 +59,24 @@ data class TaprootBip32DerivationPath(@JvmField val leaves: List<ByteVector32>, 
 data class DataEntry(@JvmField val key: ByteVector, @JvmField val value: ByteVector)
 
 /**
+ * `PSBT_IN_PARTIAL_SIG`, `PSBT_IN_BIP32_DERIVATION` and `PSBT_OUT_BIP32_DERIVATION` entries for an uncompressed public key.
+ * BIP-174 allows them, but [PublicKey] holds compressed keys only, so they are kept as raw entries in `unknown` instead of in
+ * [Input.partialSigs] and the `derivationPaths`. The library can't sign with such a key.
+ */
+internal object UncompressedKeyFields {
+    private const val PSBT_IN_PARTIAL_SIG: Byte = 0x02
+    private const val PSBT_IN_BIP32_DERIVATION: Byte = 0x06
+    private const val PSBT_OUT_BIP32_DERIVATION: Byte = 0x02
+
+    fun isInputSignature(entry: DataEntry): Boolean = entry.key[0] == PSBT_IN_PARTIAL_SIG && hasUncompressedKey(entry)
+    fun isInputDerivation(entry: DataEntry): Boolean = entry.key[0] == PSBT_IN_BIP32_DERIVATION && hasUncompressedKey(entry)
+    fun isInputEntry(entry: DataEntry): Boolean = isInputSignature(entry) || isInputDerivation(entry)
+    fun isOutputDerivation(entry: DataEntry): Boolean = entry.key[0] == PSBT_OUT_BIP32_DERIVATION && hasUncompressedKey(entry)
+
+    private fun hasUncompressedKey(entry: DataEntry): Boolean = Crypto.isPubKeyUncompressed(entry.key.drop(1).toByteArray())
+}
+
+/**
  * Global data for the PSBT.
  *
  * @param version psbt version.
@@ -108,7 +126,7 @@ sealed class Input {
     abstract val witnessUtxo: TxOut?
     /** Sighash type to be used when producing signatures for this output. */
     abstract val sighashType: Int?
-    /** Signatures as would be pushed to the stack from a scriptSig or witness. */
+    /** Signatures as would be pushed to the stack from a scriptSig or witness. Those by uncompressed keys are in [unknown]. */
     abstract val partialSigs: Map<PublicKey, ByteVector>
     /** Derivation paths used for the signatures. */
     abstract val derivationPaths: Map<PublicKey, KeyPathWithMaster>
@@ -325,7 +343,8 @@ sealed class Input {
  */
 internal val Input.signatureSighashTypes: List<Int?>
     get() {
-        val ecdsa = partialSigs.values.map { if (it.isEmpty()) null else it[it.size() - 1].toInt() and 0xff }
+        val byUncompressedKeys = unknown.filter(UncompressedKeyFields::isInputSignature).map { it.value }
+        val ecdsa = (partialSigs.values + byUncompressedKeys).map { if (it.isEmpty()) null else it[it.size() - 1].toInt() and 0xff }
         val scriptPath = unknown.filter { it.key[0] == Bip371Fields.PSBT_IN_TAP_SCRIPT_SIG }.map { it.value }
         val schnorr = (listOfNotNull(taprootKeySignature) + scriptPath).map {
             when (it.size()) {

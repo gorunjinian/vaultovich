@@ -10,6 +10,7 @@ import com.gorunjinian.vaultovich.Psbt
 import com.gorunjinian.vaultovich.PublicKey
 import com.gorunjinian.vaultovich.Script
 import com.gorunjinian.vaultovich.ScriptTree
+import com.gorunjinian.vaultovich.UncompressedKeyFields
 import com.gorunjinian.vaultovich.UpdateFailure
 import com.gorunjinian.vaultovich.XonlyPublicKey
 import com.gorunjinian.vaultovich.byteVector32
@@ -115,7 +116,8 @@ private class SilentPaymentVerifier(private val psbt: Psbt) {
         }
         // The script commits to the key's hash, so it doesn't matter which field the key comes from. A finalized input has
         // it in the witness or scriptSig only.
-        val candidates = (input.derivationPaths.keys + input.partialSigs.keys).map { it.value } + scriptSigPushes + input.scriptWitness?.stack.orEmpty()
+        val uncompressed = input.unknown.filter(UncompressedKeyFields::isInputEntry).map { it.key.drop(1) }
+        val candidates = (input.derivationPaths.keys + input.partialSigs.keys).map { it.value } + uncompressed + scriptSigPushes + input.scriptWitness?.stack.orEmpty()
         val key = candidates.firstOrNull { (it.size() == 33 || it.size() == 65) && ByteVector(Crypto.hash160(it)) == keyHash }
             ?: fail("input $index has no public key that matches the output it spends")
         // BIP-352: "only X-only and compressed public keys are permitted".

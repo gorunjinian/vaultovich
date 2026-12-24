@@ -21,6 +21,7 @@ import com.gorunjinian.vaultovich.Script
 import com.gorunjinian.vaultovich.ScriptElt
 import com.gorunjinian.vaultovich.ScriptTree
 import com.gorunjinian.vaultovich.ScriptWitness
+import com.gorunjinian.vaultovich.SigHash
 import com.gorunjinian.vaultovich.SignPolicy
 import com.gorunjinian.vaultovich.Transaction
 import com.gorunjinian.vaultovich.TxHash
@@ -46,8 +47,8 @@ class SilentPaymentVerificationTest {
         .map { it.split("\t") }
         .map { (kind, task, description, psbt) -> Vector(kind == "valid", task, description, Base64.getDecoder().decode(psbt)) }
 
-    /** The reader refuses this one until uncompressed public keys are supported (#9). */
-    private val unreadable = "can finalize: two mixed input types - only eligible inputs contribute ECDH shares (uncompressed P2PKH excluded)"
+    /** Its input 1 has an uncompressed key, which the library keeps among the unknown entries. */
+    private val uncompressedKeyVector = "can finalize: two mixed input types - only eligible inputs contribute ECDH shares (uncompressed P2PKH excluded)"
 
     private fun read(vector: Vector): Psbt = Psbt.read(vector.psbt).value(vector.description)
 
@@ -64,15 +65,15 @@ class SilentPaymentVerificationTest {
 
     @Test
     fun acceptsEveryCompleteVector() {
-        val complete = vectors.filter { it.valid && it.task == "finalize" && it.description != unreadable }
-        assertEquals(19, complete.size)
+        val complete = vectors.filter { it.valid && it.task == "finalize" }
+        assertEquals(20, complete.size)
         for (vector in complete) read(vector).verifySilentPaymentOutputs().value(vector.description)
     }
 
     @Test
     fun acceptsEveryCompleteVectorOnceFinalized() {
         // The finalizer clears the derivation paths and redeem scripts, so the keys must come from the final scripts.
-        for (vector in vectors.filter { it.valid && it.task == "finalize" && it.description != unreadable }) {
+        for (vector in vectors.filter { it.valid && it.task == "finalize" }) {
             val finalized = finalizeAll(read(vector))
             finalized.verifySilentPaymentOutputs().value(vector.description)
             finalized.extract().value(vector.description)
@@ -177,7 +178,7 @@ class SilentPaymentVerificationTest {
 
     @Test
     fun theSignersRulesAllowEveryValidVector() {
-        for (vector in vectors.filter { it.valid && it.description != unreadable }) {
+        for (vector in vectors.filter { it.valid }) {
             val psbt = read(vector)
             val hasScripts = psbt.global.tx.txOut.none { it.publicKeyScript.isEmpty() }
             for (i in psbt.inputs.indices) {
@@ -188,15 +189,38 @@ class SilentPaymentVerificationTest {
         }
     }
 
+    @Test
+    fun signaturesByUncompressedKeysAreCheckedAndClearedLikeAnyOther() {
+        val psbt = read(vectors.single { it.description == uncompressedKeyVector })
+        val input = psbt.inputs[1] as Input.NonWitnessInput.PartiallySignedNonWitnessInput
+        assertEquals(listOf("02", "06"), input.unknown.map { it.key.take(1).toHex() })
+        assertEquals(psbt, Psbt.read(Psbt.write(psbt)).value())
+
+        // The finalizer clears signatures and derivation paths, and keeps fields it doesn't know (BIP-174).
+        val other = DataEntry(ByteVector("fc0101"), ByteVector("02"))
+        val finalized = finalizeAll(psbt.copy(inputs = listOf(psbt.inputs[0], input.copy(unknown = input.unknown + other))))
+        assertEquals(listOf(other), finalized.inputs[1].unknown)
+
+        // The same signature, with SIGHASH_NONE as its type.
+        val changed = input.copy(sighashType = SigHash.SIGHASH_ALL, unknown = input.unknown.map { if (it.key[0] == 0x02.toByte()) it.copy(value = it.value.update(it.value.size() - 1, 2)) else it })
+        val mismatched = psbt.copy(inputs = listOf(psbt.inputs[0], changed))
+        val refusal = (mismatched.finalizeNonWitnessInput(1, emptyList()) as? Either.Left)?.value
+        assertTrue("$refusal", refusal is UpdateFailure.CannotFinalizeInput && refusal.reason.contains("PSBT_IN_SIGHASH_TYPE"))
+        val violation = (mismatched.sign(key(1), 0, SignPolicy.Permissive) as Either.Left).value
+        assertTrue("$violation", violation is UpdateFailure.SilentPaymentRuleViolation && violation.reason.contains("input 1 has a signature"))
+    }
+
     /** Finalizes every input from the signatures the PSBT holds. */
     private fun finalizeAll(psbt: Psbt): Psbt = psbt.inputs.foldIndexed(psbt) { i, current, input ->
         val script = Script.parse((input.witnessUtxo ?: input.nonWitnessUtxo!!.txOut[psbt.global.tx.txIn[i].outPoint.index.toInt()]).publicKeyScript)
         val redeem = input.redeemScript
         val sigs = input.partialSigs.toList()
+        val rawSig = input.unknown.firstOrNull { it.key[0] == 0x02.toByte() } // by an uncompressed key
         fun entry(type: Int) = input.unknown.first { it.key[0] == type.toByte() }
         when {
             Script.isPay2wpkh(script) || (redeem != null && Script.isPay2wpkh(redeem)) ->
                 current.finalizeWitnessInput(i, ScriptWitness(listOf(sigs[0].second, sigs[0].first.value)))
+            rawSig != null -> current.finalizeNonWitnessInput(i, listOf(OP_PUSHDATA(rawSig.value), OP_PUSHDATA(rawSig.key.drop(1))))
             Script.isPay2pkh(script) -> current.finalizeNonWitnessInput(i, listOf(OP_PUSHDATA(sigs[0].second), OP_PUSHDATA(sigs[0].first)))
             Script.isPay2sh(script) -> {
                 val keys = redeem!!.filterIsInstance<OP_PUSHDATA>().map { it.data }

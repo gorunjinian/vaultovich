@@ -36,6 +36,7 @@ class PsbtStrictFormatTest {
 
     private fun int32(v: Long) = Pack.writeInt32LE(v.toInt())
     private fun entry(keyType: Int, value: ByteArray) = DataEntry(ByteVector(byteArrayOf(keyType.toByte())), ByteVector(value))
+    private fun entry(keyType: Int, keyData: ByteArray, value: ByteArray) = DataEntry(ByteVector(byteArrayOf(keyType.toByte()) + keyData), ByteVector(value))
     private fun DataEntry.withKeyData() = copy(key = key + ByteVector("00"))
     private fun DataEntry.withTrailingByte() = copy(value = value + ByteVector("00"))
     private fun DataEntry.isType(keyType: Int) = key[0] == keyType.toByte()
@@ -172,6 +173,40 @@ class PsbtStrictFormatTest {
         // PSBT_IN_POR_COMMITMENT, PSBT_IN_PROPRIETARY and an unassigned type, all with key data.
         val entries = listOf("0901", "fc0174", "f001").map { DataEntry(ByteVector(it), ByteVector("0102")) }
         for (maps in listOf(v0, v2)) assertTrue(read(edit(maps, 1) { it + entries }).inputs[0].unknown.containsAll(entries))
+    }
+
+    @Test
+    fun uncompressedPublicKeysAreKeptAsTheyAre() {
+        // BIP-174 gives the key data as "<bytes pubkey>", and only segwit rules out uncompressed keys.
+        val uncompressed = key.publicKey().toUncompressedBin()
+        val path = ByteArray(4) { 7 } + int32(0) + int32(5)
+        val signature = entry(0x02, uncompressed, ByteArray(71) { 1 })
+        val derivation = entry(0x06, uncompressed, path)
+        val outputDerivation = entry(0x02, uncompressed, path)
+        for (maps in listOf(v0, v2)) {
+            val psbt = read(edit(edit(maps, 1) { it + signature + derivation }, 2) { it + outputDerivation })
+            for (p in listOf(psbt, (Psbt.read(Psbt.write(psbt)) as Either.Right).value)) {
+                assertTrue(p.inputs[0].unknown.containsAll(listOf(signature, derivation)))
+                assertTrue(p.outputs[0].unknown.contains(outputDerivation))
+            }
+        }
+    }
+
+    @Test
+    fun publicKeysInAnyOtherFormAreRefused() {
+        val compressed = key.publicKey().value.toByteArray()
+        val uncompressed = key.publicKey().toUncompressedBin()
+        val hybrid = uncompressed.copyOf().also { it[0] = 6 }
+        val path = ByteArray(8)
+        for (maps in listOf(v0, v2)) for ((map, type) in listOf(1 to 0x02, 1 to 0x06, 2 to 0x02)) {
+            for (bad in listOf(byteArrayOf(), compressed.copyOf(32), uncompressed.copyOf(64), uncompressed + 0, hybrid)) {
+                assertInvalid("map $map type $type, key of ${bad.size} bytes", edit(maps, map) { it + entry(type, bad, path) })
+            }
+        }
+        // The value has to be a derivation path whatever the form of the key.
+        for (maps in listOf(v0, v2)) for ((map, type) in listOf(1 to 0x06, 2 to 0x02)) for (k in listOf(compressed, uncompressed)) for (size in listOf(0, 3, 5)) {
+            assertInvalid("map $map, path of $size bytes", edit(maps, map) { it + entry(type, k, ByteArray(size)) })
+        }
     }
 
     // ------------------------------------------------------------------ values

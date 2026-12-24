@@ -451,7 +451,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
             is Input.WitnessInput.PartiallySignedWitnessInput -> {
                 if (!input.signaturesMatchSighashType) return Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, SIGHASH_MISMATCH))
                 val scriptSig = input.redeemScript?.let { script -> listOf(OP_PUSHDATA(Script.write(script))) } // p2sh-embedded segwit
-                val unknown = input.unknown.filterNot(Bip374Fields::isInputSpendingEntry)
+                val unknown = input.unknown.filterNot { Bip374Fields.isInputSpendingEntry(it) || UncompressedKeyFields.isInputEntry(it) }
                 val finalizedInput = Input.WitnessInput.FinalizedWitnessInput(input.txOut, input.nonWitnessUtxo, scriptWitness, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, unknown)
                 Either.Right(this.copy(inputs = this.inputs.updated(inputIndex, finalizedInput)))
             }
@@ -490,7 +490,7 @@ data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>,
             is Input.WitnessInput.PartiallySignedWitnessInput -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is a segwit input"))
             is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> {
                 if (!input.signaturesMatchSighashType) return Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, SIGHASH_MISMATCH))
-                val finalizedInput = Input.NonWitnessInput.FinalizedNonWitnessInput(input.inputTx, input.outputIndex, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, input.unknown)
+                val finalizedInput = Input.NonWitnessInput.FinalizedNonWitnessInput(input.inputTx, input.outputIndex, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, input.unknown.filterNot(UncompressedKeyFields::isInputEntry))
                 Either.Right(this.copy(inputs = this.inputs.updated(inputIndex, finalizedInput)))
             }
             else -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, ("cannot finalize: input has already been finalized")))
